@@ -1,4 +1,5 @@
 import { NextRequest } from 'next/server';
+import { ClientSession } from 'mongodb';
 import { getDb } from './mongodb';
 import { DscAuditLog } from './dsc-types';
 
@@ -109,7 +110,10 @@ export function validateInvoiceDscEligibility(invoice: any): { eligible: boolean
   return { eligible: true };
 }
 
-export async function recordDscAuditEntry(entry: Omit<DscAuditLog, 'id'>): Promise<void> {
+export async function recordDscAuditEntry(
+  entry: Omit<DscAuditLog, 'id'>,
+  session?: ClientSession
+): Promise<void> {
   const db = await getActiveDb();
-  await db.collection('dsc_audit_logs').insertOne(entry);
+  await db.collection('dsc_audit_logs').insertOne(entry, session ? { session } : {});
 }

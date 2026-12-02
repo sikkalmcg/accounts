@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { ObjectId } from 'mongodb';
 import { authenticateDscUser, getActiveDb } from '@/lib/dsc-auth';
 import { DscSignatureVerificationError, finalizeHardwareSignedInvoice } from '@/lib/dsc-service';
+import { dscJsonError, dscMethodNotAllowed } from '@/lib/dsc-api-response';
 
 export async function POST(request: NextRequest) {
   try {
@@ -40,14 +41,28 @@ export async function POST(request: NextRequest) {
       ? error.message
       : 'Unable to verify and finalize hardware DSC signature.';
     if (error instanceof DscSignatureVerificationError) {
-      return NextResponse.json(
-        { error: message, code: error.code, check: error.check },
-        { status: 400 }
-      );
+      return dscJsonError(error, message, 400, { code: error.code, check: error.check });
     }
-    return NextResponse.json(
-      { error: message },
-      { status: 400 }
-    );
+    return dscJsonError(error, message);
   }
+}
+
+export async function GET() {
+  return dscMethodNotAllowed('POST');
+}
+
+export async function PUT() {
+  return dscMethodNotAllowed('POST');
+}
+
+export async function PATCH() {
+  return dscMethodNotAllowed('POST');
+}
+
+export async function DELETE() {
+  return dscMethodNotAllowed('POST');
+}
+
+export async function OPTIONS() {
+  return dscMethodNotAllowed('POST');
 }

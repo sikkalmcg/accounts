@@ -1,28 +1,39 @@
-# Windows DSC Certificate Bridges
+# Sikka DSC Bridge
 
-The app uses two local bridges:
+The self-contained Windows bridge runs on the user's PC. The browser uses `http://127.0.0.1:17843` for certificate discovery and `http://127.0.0.1:17844` for signing and PIN operations. The bridge listens on IPv4 loopback only. The Next.js server handles invoice preparation/finalization and audit records; it never receives the PIN.
 
-- Discovery: `npm run dsc-bridge` starts `dsc-bridge/windows-cert-bridge.js` on `http://127.0.0.1:17843`.
-- Signing: the app's **Start DSC Bridge** control starts this .NET 8 service on `http://127.0.0.1:17844`.
+The .NET bridge listens only on IPv4 loopback and accepts browser origins from `https://accounts.sikkaind.com`, `http://localhost:9002`, and `http://127.0.0.1:9002`. Set `DSC_ALLOWED_ORIGINS` to a comma-separated list of exact origins to customize that list; wildcards are not supported.
 
-The discovery bridge reads the current user's Windows Personal (`CurrentUser\My`) store and exposes `/health`, `/certificates` (usable certificates only), and `/certificates?all=1` (including hidden certificates and their exclusion reasons). It reports certificate metadata and private-key availability but never opens private keys.
+## Publish (Windows x64)
 
-The .NET signer exposes `/health` with `signing.windowsStore` capability, `/sign-pdf`, and local PIN-management endpoints. It runs only as a 64-bit x64 process in the logged-in user's interactive session, looks up the selected thumbprint only in `CurrentUser\My`, and requires the `Microsoft Smart Card Key Storage Provider`. Signing uses one CNG RSA key object for detached SHA-256 CMS over the prepared PDF ByteRange and includes the certificate chain. A framework `Pkcs9SigningTime` attribute ensures `SignedCms` emits the required `contentType` and `messageDigest` attributes; the bridge decodes, checks, and validates those attributes before returning a signature.
-
-DSC Settings can save an optional smart-card PIN after the provider verifies it with one test signature. The bridge stores it at `%LOCALAPPDATA%\SikkaDscBridge\saved-pins.json`, encrypted with Windows DPAPI using the `CurrentUser` scope and thumbprint-derived entropy. `/pin/status` reports only whether a PIN is saved and its save time; no endpoint returns the PIN. Signing uses the saved PIN without automatic retries. If no PIN is saved, the provider can display its own PIN prompt. Provider diagnostics log exception type, HRESULT, provider name/type, and whether a PIN was supplied, never the PIN. The application server and browser storage do not receive saved PINs.
-
-## Run the certificate discovery bridge
-
-On Windows 10 / Windows 11, run:
+With the .NET 8 SDK installed, publish a self-contained, single-file executable:
 
 ```powershell
-npm run dsc-bridge
+dotnet publish .\DscTokenBridge.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o .\publish
 ```
 
-The Windows Certificate Store bridge does not require USB token middleware to enumerate certificates. For certificates whose private keys are held by a hardware token, the corresponding vendor provider may still be needed by a signing implementation.
+For distribution, copy `publish\DscTokenBridge.exe` and the two PowerShell scripts into a release folder or ZIP. Do not commit the executable or `bin`/`obj` output to the repository. The executable serves both ports when 17843 is free; if an older certificate bridge already occupies that port, it uses 17844 for signing and the existing process continues to serve certificate discovery. Close any old bridge before starting the packaged bridge if you want the single executable to serve both ports.
 
-## Legacy USB signer fallback
+## Install and use (English)
 
-The existing `SikkaDscBridge.cs`, executable, and launcher remain available as the legacy USB-token fallback. They are not started by `npm run dsc-bridge` or the app's two-bridge control flow. The SDK project excludes the legacy .NET Framework source so it can build the .NET 8 signer independently.
+1. Extract the release ZIP.
+2. In that folder, right-click `install-dsc-bridge.ps1` and choose **Run with PowerShell**. This installs the bridge for the current Windows user, adds a Start Menu shortcut, and starts it automatically at that user's logon in the interactive session.
+3. Plug in the DSC token.
+4. Open `https://accounts.sikkaind.com` in Chrome or Edge.
+5. Open **DSC Settings**, click **Check bridge**, then **Detect Certificates**.
+6. If the browser asks for local network access, click **Allow** for `accounts.sikkaind.com`.
 
-Additional allowed browser origins can be provided as a comma-separated `DSC_ALLOWED_ORIGINS` environment variable. Requests without an Origin header (for example, local command-line checks) are also accepted.
+The bridge must remain running in the logged-in user's session. It cannot be started or restarted remotely by the website.
+
+To uninstall, run `uninstall-dsc-bridge.ps1` from the extracted release folder. It removes the shortcuts and executable but leaves other per-user data untouched.
+
+## Install and use (हिन्दी)
+
+1. रिलीज़ ZIP को Extract करें।
+2. उसी फ़ोल्डर में `install-dsc-bridge.ps1` पर right-click करके **Run with PowerShell** चुनें। Bridge वर्तमान Windows user के लिए install होगा, Start Menu shortcut बनेगा और उसी user के interactive session में login पर अपने-आप शुरू होगा।
+3. DSC token लगाएँ।
+4. Chrome या Edge में `https://accounts.sikkaind.com` खोलें।
+5. **DSC Settings** खोलें, **Check bridge** दबाएँ, फिर **Detect Certificates** दबाएँ।
+6. यदि browser local network access की अनुमति माँगे, तो `accounts.sikkaind.com` के लिए **Allow** चुनें।
+
+Bridge को logged-in user के session में चालू रहना चाहिए। Website इसे दूर से start या restart नहीं कर सकती। यह certificate discovery के लिए port 17843 और signing/PIN operations के लिए port 17844 उपयोग करता है।

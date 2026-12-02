@@ -1,82 +1,98 @@
 import type { DscAuditLog, DscCertificate, DscSignatureMetadata } from './dsc-types';
+import { DSC_BRIDGE_CONFIG, getDscBridgeOfflineMessage } from './dsc-bridge-config';
+import { DscRequestError, fetchDscJson } from './dsc-api-client';
 
 const DSC_ENDPOINTS = {
-  discovery: 'http://127.0.0.1:17843',
-  signer: 'http://127.0.0.1:17844',
-  app: {
-    bridgeControl: '/api/dsc/bridge/control',
-    prepare: '/api/dsc/prepare',
-    finalize: '/api/dsc/finalize',
-    audit: '/api/dsc/audit',
-  },
+  prepare: '/api/dsc/prepare',
+  finalize: '/api/dsc/finalize',
+  audit: '/api/dsc/audit',
 } as const;
 const CLIENT_ID = 'Sikka-Accounts-VF03';
 const SELECTED_CERT_KEY = 'vf03_selected_dsc_certificate';
 
 let cachedBridgeSessionId: string | null = null;
+const pendingFailureAudits = new Map<string, {
+  path: string;
+  headers: Record<string, string>;
+  body: string;
+}>();
+let failureAuditRetryTimer: number | undefined;
 
-function getDscRequestUrl(input: string): string {
-  if (/^https?:\/\//i.test(input) || typeof window === 'undefined') return input;
-  return new URL(input, window.location.origin).toString();
+function scheduleFailureAuditRetry() {
+  if (failureAuditRetryTimer !== undefined || typeof window === 'undefined') return;
+  failureAuditRetryTimer = window.setTimeout(async () => {
+    failureAuditRetryTimer = undefined;
+    const queued = Array.from(pendingFailureAudits.entries());
+    for (const [key, audit] of queued) {
+      try {
+        await fetchDscJson(audit.path, {
+          method: 'POST',
+          headers: audit.headers,
+          body: audit.body,
+        });
+        pendingFailureAudits.delete(key);
+      } catch {
+        // Keep the original signing failure visible; retain this queue entry for a later retry.
+      }
+    }
+  }, 5000);
 }
 
-function getDscResponseError(data: unknown, response: Response, url: string): Error {
-  const body = data && typeof data === 'object'
-    ? data as { error?: unknown; code?: unknown }
-    : {};
-  const detail = typeof body.error === 'string'
-    ? `${typeof body.code === 'string' ? `[${body.code}] ` : ''}${body.error}`
-    : `DSC request failed (HTTP ${response.status}) from ${url}.`;
-  return new Error(`${detail} (HTTP ${response.status})`);
-}
-
-async function parseDscJsonResponse<T>(response: Response, url: string): Promise<T> {
-  const isOk = response.ok;
-  const contentType = response.headers.get('content-type') || '';
-  const isJson = /application\/(?:[\w.-]+\+)?json(?:\s*;|$)/i.test(contentType);
-  if (!isJson) {
-    const body = await response.text();
-    const isHtml = /text\/html|application\/xhtml\+xml/i.test(contentType) ||
-      /^\s*(?:<!doctype\s+html|<html\b|<head\b)/i.test(body);
-    throw new Error(
-      `Server returned ${isHtml ? 'HTML' : 'non-JSON content'} (status ${response.status}) from ${url}. Is the DSC bridge running the latest version?`
-    );
-  }
-
-  let data: T;
+async function fetchBridgeJsonAt<T>(
+  baseUrl: string,
+  path: string,
+  init: RequestInit = {},
+  retryOnUnauthorized = true
+): Promise<T> {
+  if (!cachedBridgeSessionId) await ensureBridgeHandshake(init.signal || undefined);
   try {
-    data = await response.json() as T;
-  } catch {
-    throw new Error(`Server returned invalid JSON (status ${response.status}) from ${url}.`);
-  }
-  if (!isOk) throw getDscResponseError(data, response, url);
-  return data;
-}
-
-async function fetchDscJson<T>(input: string, init?: RequestInit): Promise<T> {
-  const url = getDscRequestUrl(input);
-  let response: Response;
-  try {
-    response = await fetch(input, init);
+    return await fetchDscJson<T>(`${baseUrl}${path}`, {
+      ...init,
+      headers: {
+        ...(init.headers || {}),
+        'X-Sikka-Dsc-Client': CLIENT_ID,
+        'X-Sikka-Bridge-Session': cachedBridgeSessionId || '',
+      },
+    });
   } catch (error) {
-    if (init?.signal?.aborted) throw error;
-    const detail = error instanceof Error ? error.message : 'Network request failed.';
-    throw new Error(`Could not reach DSC endpoint ${url}: ${detail}`);
+    if (
+      retryOnUnauthorized &&
+      error instanceof DscRequestError &&
+      error.status === 401
+    ) {
+      cachedBridgeSessionId = null;
+      await ensureBridgeHandshake(init.signal || undefined);
+      return fetchBridgeJsonAt(baseUrl, path, init, false);
+    }
+    throw error;
   }
-  return parseDscJsonResponse<T>(response, url);
 }
 
-async function fetchBridgeJson<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const url = `${DSC_ENDPOINTS.signer}${path}`;
-  let response: Response;
+function fetchSigningBridgeJson<T>(
+  path: string,
+  init: RequestInit = {},
+  retryOnUnauthorized = true
+): Promise<T> {
+  return fetchBridgeJsonAt(
+    DSC_BRIDGE_CONFIG.signingBaseUrl,
+    path,
+    init,
+    retryOnUnauthorized
+  );
+}
+
+async function fetchCertificateBridgeJson<T>(
+  path: string,
+  init: RequestInit = {}
+): Promise<T> {
   try {
-    response = await bridgeFetch(path, init);
+    return await fetchDscJson<T>(`${DSC_BRIDGE_CONFIG.certificateBaseUrl}${path}`, init);
   } catch (error) {
-    if (init.signal?.aborted) throw error;
-    const detail = error instanceof Error ? error.message : 'Network request failed.';
-    throw new Error(`Could not reach DSC endpoint ${url}: ${detail}`);
+    if (error instanceof DscRequestError && error.status === 401) {
+      return fetchBridgeJsonAt(DSC_BRIDGE_CONFIG.certificateBaseUrl, path, init);
+    }
+    throw error;
   }
-  return parseDscJsonResponse<T>(response, url);
 }
 
 interface WindowsStoreCertificate {
@@ -130,15 +146,12 @@ export interface DscConnectionTestResult {
   certificate?: DscCertificate;
 }
 
-export interface DscBridgeControlResult {
-  success: boolean;
-  message: string;
-}
-
 export interface DscSigningCapability {
   bridgeRunning: boolean;
+  certificateBridgeRunning: boolean;
   windowsStore: boolean | null;
   message: string;
+  certificateMessage: string;
 }
 
 export interface DscSavedPinStatus {
@@ -149,11 +162,11 @@ export interface DscSavedPinStatus {
 export async function getSavedDscPinStatus(
   certificateThumbprint: string
 ): Promise<DscSavedPinStatus> {
-  const data = await fetchBridgeJson<Partial<DscSavedPinStatus> & { error?: string }>(
+  const data = await fetchSigningBridgeJson<Partial<DscSavedPinStatus> & { error?: string }>(
     `/pin/status?thumbprint=${encodeURIComponent(certificateThumbprint)}`
   );
   if (typeof data.saved !== 'boolean') {
-    throw new Error(`The DSC bridge returned an invalid PIN status from ${DSC_ENDPOINTS.signer}/pin/status.`);
+    throw new Error(`The signing bridge returned an invalid PIN status from ${DSC_BRIDGE_CONFIG.signingBaseUrl}/pin/status.`);
   }
   return { saved: data.saved, savedAt: typeof data.savedAt === 'string' ? data.savedAt : null };
 }
@@ -170,7 +183,7 @@ export async function saveDscPin(
     throw new Error('Type the actual smart-card PIN; a masked placeholder cannot be saved.');
   }
 
-  const data = await fetchBridgeJson<Partial<DscSavedPinStatus> & {
+  const data = await fetchSigningBridgeJson<Partial<DscSavedPinStatus> & {
     error?: string;
     code?: string;
   }>('/pin', {
@@ -179,81 +192,65 @@ export async function saveDscPin(
     body: JSON.stringify({ certificateId: certificateThumbprint, pin: trimmedPin }),
   });
   if (data.saved !== true) {
-    throw new Error(data.error || `The local DSC bridge did not confirm PIN saving (${DSC_ENDPOINTS.signer}/pin).`);
+    throw new Error(data.error || `The local DSC bridge did not confirm PIN saving (${DSC_BRIDGE_CONFIG.signingBaseUrl}/pin).`);
   }
   return { saved: true, savedAt: typeof data.savedAt === 'string' ? data.savedAt : null };
 }
 
 export async function removeDscPin(certificateThumbprint: string): Promise<void> {
-  await fetchBridgeJson<{ error?: string }>(
+  await fetchSigningBridgeJson<{ error?: string }>(
     `/pin?certificateId=${encodeURIComponent(certificateThumbprint)}`,
     { method: 'DELETE' }
   );
 }
 
-export async function controlLocalDscBridge(action: 'start' | 'restart'): Promise<DscBridgeControlResult> {
-  try {
-    const data = await fetchDscJson<{ success?: boolean; message?: string; error?: string }>(
-      DSC_ENDPOINTS.app.bridgeControl,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        cache: 'no-store',
-        body: JSON.stringify({ action }),
-      }
-    );
-    return {
-      success: Boolean(data.success),
-      message: data.error || data.message || 'Bridge control command completed.',
-    };
-  } catch (error) {
-    return {
-      success: false,
-      message: error instanceof Error
-        ? error.message
-        : 'Could not contact the local Sikka Account bridge-control service.',
-    };
-  }
-}
-
 export async function detectLocalDscSigningCapability(signal?: AbortSignal): Promise<DscSigningCapability> {
-  try {
-    const health = await fetchDscJson<{
+  const [certificateHealth, signingHealth] = await Promise.allSettled([
+    fetchDscJson<{ success?: boolean; status?: string }>(
+      `${DSC_BRIDGE_CONFIG.certificateBaseUrl}/health`,
+      { signal }
+    ),
+    fetchDscJson<{
       success?: boolean;
       status?: string;
       signing?: { windowsStore?: boolean };
-      error?: string;
-    }>(`${DSC_ENDPOINTS.signer}/health`, {
-      method: 'GET',
-      cache: 'no-store',
-      signal,
-    });
-    if (!health.success || health.status !== 'online') {
-      return {
-        bridgeRunning: false,
-        windowsStore: null,
-        message: health.error || 'Windows DSC signing bridge is offline.',
-      };
-    }
-    return {
-      bridgeRunning: true,
-      windowsStore: typeof health.signing?.windowsStore === 'boolean'
-        ? health.signing.windowsStore
-        : null,
-      message: health.signing?.windowsStore === true
-        ? 'Windows Certificate Store signing is supported.'
-        : health.signing?.windowsStore === false
-          ? 'This bridge does not support Windows Certificate Store signing.'
-          : 'The bridge did not report Windows Certificate Store signing capability.',
-    };
-  } catch (error) {
-    if (signal?.aborted) throw error;
-    return {
-      bridgeRunning: false,
-      windowsStore: null,
-      message: error instanceof Error ? error.message : 'Windows DSC signing bridge is offline.',
-    };
-  }
+    }>(`${DSC_BRIDGE_CONFIG.signingBaseUrl}/health`, { signal }),
+  ]);
+  if (signal?.aborted) throw signal.reason;
+
+  const certificateBridgeRunning =
+    certificateHealth.status === 'fulfilled' &&
+    certificateHealth.value.success === true &&
+    certificateHealth.value.status === 'online';
+  const bridgeRunning =
+    signingHealth.status === 'fulfilled' &&
+    signingHealth.value.success === true &&
+    signingHealth.value.status === 'online';
+  const windowsStore = signingHealth.status === 'fulfilled'
+    ? signingHealth.value.signing?.windowsStore ?? null
+    : null;
+
+  return {
+    bridgeRunning,
+    certificateBridgeRunning,
+    windowsStore,
+    message: bridgeRunning
+      ? windowsStore === true
+        ? 'Signing bridge is online and supports Windows Certificate Store signing.'
+        : 'Signing bridge is online but did not confirm Windows Certificate Store signing support.'
+      : signingHealth.status === 'rejected'
+        ? signingHealth.reason instanceof Error
+          ? signingHealth.reason.message
+          : getDscBridgeOfflineMessage('signing')
+        : getDscBridgeOfflineMessage('signing'),
+    certificateMessage: certificateBridgeRunning
+      ? 'Certificate bridge is online.'
+      : certificateHealth.status === 'rejected'
+        ? certificateHealth.reason instanceof Error
+          ? certificateHealth.reason.message
+          : getDscBridgeOfflineMessage('certificate')
+        : getDscBridgeOfflineMessage('certificate'),
+  };
 }
 
 function getCurrentAppUser(): { username: string; name: string } {
@@ -279,7 +276,7 @@ async function ensureBridgeHandshake(signal?: AbortSignal): Promise<{
     signing?: { windowsStore?: boolean };
     bridgeSessionId?: string;
     detectedMiddleware?: string[];
-  }>(`${DSC_ENDPOINTS.signer}/health`, {
+  }>(`${DSC_BRIDGE_CONFIG.signingBaseUrl}/health`, {
     method: 'GET',
     cache: 'no-store',
     signal,
@@ -297,34 +294,6 @@ async function ensureBridgeHandshake(signal?: AbortSignal): Promise<{
   };
 }
 
-async function bridgeFetch(
-  path: string,
-  init: RequestInit = {},
-  retryOn401 = true
-): Promise<Response> {
-  if (!cachedBridgeSessionId) {
-    await ensureBridgeHandshake(init.signal || undefined);
-  }
-
-  const res = await fetch(`${DSC_ENDPOINTS.signer}${path}`, {
-    ...init,
-    cache: 'no-store',
-    headers: {
-      ...(init.headers || {}),
-      'X-Sikka-Dsc-Client': CLIENT_ID,
-      'X-Sikka-Bridge-Session': cachedBridgeSessionId || '',
-    },
-  });
-
-  if (res.status === 401 && retryOn401) {
-    cachedBridgeSessionId = null;
-    await ensureBridgeHandshake(init.signal || undefined);
-    return bridgeFetch(path, init, false);
-  }
-
-  return res;
-}
-
 /**
  * Reads usable Windows Certificate Store entries from the local bridge.
  */
@@ -337,7 +306,7 @@ export async function detectLocalDscTokens(options?: {
     success?: boolean;
     status?: string;
     error?: string;
-  }>(`${DSC_ENDPOINTS.discovery}/health`, {
+  }>(`${DSC_BRIDGE_CONFIG.certificateBaseUrl}/health`, {
     method: 'GET',
     cache: 'no-store',
     signal,
@@ -347,13 +316,12 @@ export async function detectLocalDscTokens(options?: {
   }
 
   const endpoint = options?.includeAll ? '/certificates?all=1' : '/certificates';
-  const data = await fetchDscJson<WindowsStoreCertificatesResponse>(
-    `${DSC_ENDPOINTS.discovery}${endpoint}`,
+  const data = await fetchCertificateBridgeJson<WindowsStoreCertificatesResponse>(
+    endpoint,
     {
-      method: 'GET',
-      cache: 'no-store',
-      signal,
-    }
+    method: 'GET',
+    signal,
+    },
   );
   if (!data?.success || !Array.isArray(data.certificates)) {
     throw new Error(data?.error || 'Failed to read certificates from the Windows Certificate Store bridge.');
@@ -493,28 +461,33 @@ async function recordFailureAudit({
 }) {
   const user = getCurrentAppUser();
   if (!user.username) return;
+  const body = JSON.stringify({
+    invoiceId,
+    certificateHolder: certificate?.holderName || 'N/A',
+    certificateThumbprint: certificate?.thumbprint || certificate?.id || '',
+    certificateSerialNumber: certificate?.serialNumber || 'N/A',
+    certificateIssuer: certificate?.issuer || 'N/A',
+    errorDetails,
+    dscStatus,
+  });
+  const headers = {
+    'Content-Type': 'application/json',
+    'x-sikka-user-id': user.username,
+  };
   try {
-    await fetchDscJson(DSC_ENDPOINTS.app.audit, {
+    await fetchDscJson(DSC_ENDPOINTS.audit, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-sikka-user-id': user.username,
-      },
-      body: JSON.stringify({
-        invoiceId,
-        certificateHolder: certificate?.holderName || 'N/A',
-        certificateThumbprint: certificate?.thumbprint || certificate?.id || '',
-        certificateSerialNumber: certificate?.serialNumber || 'N/A',
-        certificateIssuer: certificate?.issuer || 'N/A',
-        errorDetails,
-        dscStatus,
-      }),
+      headers,
+      body,
     });
-  } catch (error) {
-    console.error(
-      'Failed to record DSC failure audit:',
-      error instanceof Error ? error.message : 'Unknown audit error.'
-    );
+  } catch {
+    const key = `${invoiceId}:${Date.now()}:${pendingFailureAudits.size}`;
+    pendingFailureAudits.set(key, {
+      path: DSC_ENDPOINTS.audit,
+      headers,
+      body,
+    });
+    scheduleFailureAuditRetry();
   }
 }
 
@@ -538,13 +511,28 @@ export async function signInvoiceWithHardwareDscToken({
   if (!user.username) {
     throw new Error('User session not found. Please log in again.');
   }
+  const signingCapability = await detectLocalDscSigningCapability();
+  if (!signingCapability.certificateBridgeRunning) {
+    await recordFailureAudit({
+      invoiceId,
+      certificate,
+      errorDetails: signingCapability.certificateMessage,
+      dscStatus: 'Failed',
+    });
+    throw new Error(signingCapability.certificateMessage);
+  }
+  if (!signingCapability.bridgeRunning) {
+    await recordFailureAudit({
+      invoiceId,
+      certificate,
+      errorDetails: signingCapability.message,
+      dscStatus: 'Failed',
+    });
+    throw new Error(signingCapability.message);
+  }
   if (certificate.certificateSource === 'windows_store') {
     if (!certificate.thumbprint) {
       throw new Error('The selected Windows certificate has no thumbprint.');
-    }
-    const signingCapability = await detectLocalDscSigningCapability();
-    if (!signingCapability.bridgeRunning) {
-      throw new Error(signingCapability.message);
     }
     if (signingCapability.windowsStore !== true) {
       throw new Error(signingCapability.message);
@@ -557,7 +545,7 @@ export async function signInvoiceWithHardwareDscToken({
     error?: string;
   };
   try {
-    prepareData = await fetchDscJson(DSC_ENDPOINTS.app.prepare, {
+    prepareData = await fetchDscJson(DSC_ENDPOINTS.prepare, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -580,18 +568,18 @@ export async function signInvoiceWithHardwareDscToken({
   }
   if (!prepareData.preparedPdfBase64 || !prepareData.metadata) {
     const message = prepareData.error ||
-      `DSC preparation response was incomplete (${DSC_ENDPOINTS.app.prepare}).`;
+      `DSC preparation response was incomplete (${DSC_ENDPOINTS.prepare}).`;
     await recordFailureAudit({ invoiceId, certificate, errorDetails: message, dscStatus: 'Failed' });
     throw new Error(message);
   }
 
   let signedPdfBase64 = '';
   try {
-    const signData = await fetchBridgeJson<{
+    const signData = await fetchSigningBridgeJson<{
       signedPdfBase64?: string;
       error?: string;
       code?: string;
-    }>('/sign-pdf', {
+    }>('/sign', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -602,18 +590,13 @@ export async function signInvoiceWithHardwareDscToken({
 
     if (!signData.signedPdfBase64) {
       const errMsg = signData.error ||
-        `The Windows DSC signer returned no signed PDF (${DSC_ENDPOINTS.signer}/sign-pdf).`;
+        `The Windows DSC signer returned no signed PDF (${DSC_BRIDGE_CONFIG.signingBaseUrl}/sign).`;
       throw new Error(errMsg);
     }
     signedPdfBase64 = signData.signedPdfBase64;
   } catch (error) {
     const message = error instanceof Error ? error.message : 'The Windows DSC signer failed to sign the PDF.';
-    const isNetworkErr =
-      (error instanceof Error && error.name === 'TypeError') ||
-      /Could not reach DSC endpoint|Failed to fetch|NetworkError|ECONNREFUSED/i.test(message);
-    const failureMessage = isNetworkErr
-      ? 'Local Windows DSC signing bridge is unreachable. Start the DSC bridges and try again.'
-      : message;
+    const failureMessage = message;
     await recordFailureAudit({
       invoiceId,
       certificate,
@@ -632,7 +615,7 @@ export async function signInvoiceWithHardwareDscToken({
       success?: boolean;
       dscSignature?: DscSignatureMetadata;
       error?: string;
-    }>(DSC_ENDPOINTS.app.finalize, {
+    }>(DSC_ENDPOINTS.finalize, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -658,9 +641,7 @@ export async function signInvoiceWithHardwareDscToken({
     };
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Backend verification of DSC signature failed.';
-    if (/Server returned (?:HTML|non-JSON content|invalid JSON)|Could not reach DSC endpoint/.test(message)) {
-      await recordFailureAudit({ invoiceId, certificate, errorDetails: message, dscStatus: 'Failed' });
-    }
+    await recordFailureAudit({ invoiceId, certificate, errorDetails: message, dscStatus: 'Failed' });
     throw error;
   }
 }
@@ -669,7 +650,7 @@ export async function fetchDscAuditHistory(invoiceNumber: string): Promise<DscAu
   const user = getCurrentAppUser();
   if (!user.username) return [];
   const data = await fetchDscJson<DscAuditLog[]>(
-    `${DSC_ENDPOINTS.app.audit}?invoiceNumber=${encodeURIComponent(invoiceNumber)}`,
+    `${DSC_ENDPOINTS.audit}?invoiceNumber=${encodeURIComponent(invoiceNumber)}`,
     {
       cache: 'no-store',
       headers: {

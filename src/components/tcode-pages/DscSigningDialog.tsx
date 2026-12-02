@@ -30,7 +30,6 @@ import {
   saveDefaultDscCertificateId,
   saveDscPin,
   testDscCertificateConnection,
-  controlLocalDscBridge,
   type DscConnectionTestResult,
   type DscSavedPinStatus,
   type DscSigningCapability,
@@ -143,8 +142,10 @@ export default function DscSigningDialog({
   const [bridgeRunning, setBridgeRunning] = useState<boolean>(false);
   const [signingCapability, setSigningCapability] = useState<DscSigningCapability>({
     bridgeRunning: false,
+    certificateBridgeRunning: false,
     windowsStore: null,
-    message: "Windows DSC signing bridge is offline.",
+    message: "Signing bridge (port 17844) is not running on this PC. Start Sikka DSC Bridge, keep the token plugged in, then click Check bridge.",
+    certificateMessage: "Certificate bridge (port 17843) is not running on this PC. Start Sikka DSC Bridge, keep the token plugged in, then click Check bridge.",
   });
   const [tokenConnected, setTokenConnected] = useState<boolean>(false);
   const [certificates, setCertificates] = useState<DscCertificate[]>([]);
@@ -182,13 +183,17 @@ export default function DscSigningDialog({
     setLoading(true);
     setError(null);
     setTestResult(null);
+    let capability: DscSigningCapability | null = null;
     try {
-      const [detected, capability] = await Promise.all([
-        detectLocalDscTokens({ includeAll: shouldIncludeAll }),
-        detectLocalDscSigningCapability(),
-      ]);
-      let data = detected;
+      capability = await detectLocalDscSigningCapability();
       setSigningCapability(capability);
+      setBridgeRunning(capability.certificateBridgeRunning);
+      if (!capability.certificateBridgeRunning) {
+        throw new Error(capability.certificateMessage);
+      }
+
+      const detected = await detectLocalDscTokens({ includeAll: shouldIncludeAll });
+      let data = detected;
       if (!shouldIncludeAll && data.usableCount === 0 && (data.hiddenCount || 0) > 0) {
         data = await detectLocalDscTokens({ includeAll: true });
       }
@@ -201,7 +206,11 @@ export default function DscSigningDialog({
       setHiddenCount(data.hiddenCount || 0);
       setCertificateSource(data.source === "windows_store" ? "Windows Certificate Store" : "");
       setDetectedMiddleware(data.detectedMiddleware || []);
-      setStatusMessage(data.statusMessage || "Scan completed.");
+      setStatusMessage(
+        capability.bridgeRunning
+          ? data.statusMessage || "Scan completed."
+          : capability.message
+      );
       setLastScannedAt(data.scannedAt || new Date().toLocaleTimeString("en-IN"));
 
       const currentSaved = getSavedDscCertificateId();
@@ -217,12 +226,8 @@ export default function DscSigningDialog({
 
       onCertificateUpdatedRef.current?.(found, chosen);
     } catch (err: any) {
-      setBridgeRunning(false);
-      setSigningCapability({
-        bridgeRunning: false,
-        windowsStore: null,
-        message: "Windows DSC signing bridge is offline.",
-      });
+      setBridgeRunning(capability?.certificateBridgeRunning ?? false);
+      if (capability) setSigningCapability(capability);
       setTokenConnected(false);
       setCertificates([]);
       setHiddenCertificates([]);
@@ -230,7 +235,12 @@ export default function DscSigningDialog({
       setHiddenCount(0);
       setCertificateSource("");
       setSelectedCertId("");
-      setStatusMessage("Run npm run dsc-bridge, then click Detect.");
+      setStatusMessage(
+        capability && !capability.bridgeRunning
+          ? capability.message
+          : capability?.certificateMessage ||
+            "Certificate bridge (port 17843) is not running on this PC. Start Sikka DSC Bridge, keep the token plugged in, then click Check bridge."
+      );
       setError(err?.message || "Could not read certificates from the Windows Certificate Store bridge.");
     } finally {
       setLoading(false);
@@ -260,6 +270,10 @@ export default function DscSigningDialog({
   );
 
   const selectedCertStatus = getCertDisplayStatus(selectedCert);
+  const bridgeOffline = !bridgeRunning || !signingCapability.bridgeRunning;
+  const bridgeOfflineMessage = !bridgeRunning
+    ? signingCapability.certificateMessage
+    : signingCapability.message;
   const isWindowsStoreSource = certificateSource === "Windows Certificate Store";
   const selectedCertThumbprint = selectedCert?.thumbprint || selectedCert?.id || "";
   const normalizedSavedThumbprint = savedCertId?.replace(/\s/g, "").toUpperCase() || "";
@@ -304,20 +318,25 @@ export default function DscSigningDialog({
     [hiddenCertificates, searchQuery]
   );
 
-  const handleBridgeControl = async (action: "start" | "restart") => {
+  const handleCheckBridge = async () => {
     setBridgeControlLoading(true);
     setBridgeControlNotice(null);
     setError(null);
     try {
-      const result = await controlLocalDscBridge(action);
-      setBridgeControlNotice(result.message);
-      if (result.success) {
-        window.setTimeout(() => void handleDetectTokens(), 2500);
+      const capability = await detectLocalDscSigningCapability();
+      setSigningCapability(capability);
+      setBridgeRunning(capability.certificateBridgeRunning);
+      if (capability.bridgeRunning && capability.certificateBridgeRunning) {
+        setBridgeControlNotice("Both Sikka DSC bridges are online. Click Detect Certificates to load certificates.");
       } else {
-        setError(result.message);
+        const message = !capability.certificateBridgeRunning
+          ? capability.certificateMessage
+          : capability.message;
+        setStatusMessage(message);
+        setError(message);
       }
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : "Could not control the DSC bridges.");
+      setError(err instanceof Error ? err.message : "Could not check the local DSC bridge.");
     } finally {
       setBridgeControlLoading(false);
     }
@@ -457,23 +476,12 @@ export default function DscSigningDialog({
                     type="button"
                     variant="outline"
                     size="sm"
-                    onClick={() => void handleBridgeControl("start")}
+                    onClick={() => void handleCheckBridge()}
                     disabled={bridgeControlLoading}
-                    className="h-7 text-[10px] font-bold rounded-none bg-white border-slate-400 hover:bg-slate-100 text-blue-900 cursor-pointer"
+                    className="h-7 text-[10px] font-bold rounded-none bg-white border-slate-400 hover:bg-slate-100 text-blue-900 gap-1 cursor-pointer"
                   >
-                    {bridgeControlLoading ? <Loader2 className="h-3 w-3 animate-spin" /> : null}
-                    Start DSC Bridge
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    onClick={() => void handleBridgeControl("restart")}
-                    disabled={bridgeControlLoading}
-                    className="h-7 text-[10px] font-bold rounded-none bg-white border-slate-400 hover:bg-slate-100 text-blue-900 cursor-pointer"
-                  >
-                    <RefreshCw className="h-3 w-3" />
-                    Restart DSC Bridge
+                    <RefreshCw className={`h-3 w-3 ${bridgeControlLoading ? "animate-spin" : ""}`} />
+                    Check bridge
                   </Button>
                   <Button
                     type="button"
@@ -507,7 +515,7 @@ export default function DscSigningDialog({
               <div className="p-3 space-y-2">
                 <div
                   className={`p-2.5 border flex items-center justify-between gap-3 ${
-                    !bridgeRunning
+                    bridgeOffline
                       ? "bg-red-50 border-red-300 text-red-900"
                       : selectedCertStatus === "Expired" || selectedCertStatus === "Invalid"
                         ? "bg-amber-50 border-amber-300 text-amber-900"
@@ -515,7 +523,7 @@ export default function DscSigningDialog({
                   }`}
                 >
                   <div className="flex items-start gap-2.5">
-                    {!bridgeRunning ? (
+                    {bridgeOffline ? (
                       <AlertTriangle className="h-5 w-5 text-red-600 shrink-0 mt-0.5" />
                     ) : selectedCertStatus !== "Valid" ? (
                       <ShieldAlert className="h-5 w-5 text-amber-600 shrink-0 mt-0.5" />
@@ -524,31 +532,35 @@ export default function DscSigningDialog({
                     )}
                     <div>
                       <div className="text-xs font-bold">
-                        {!bridgeRunning
-                          ? "Windows Certificate Store Bridge Offline"
+                        {bridgeOffline
+                          ? !bridgeRunning
+                            ? "Certificate bridge offline"
+                            : "Signing bridge offline"
                           : selectedCert
                             ? `${certificateSource} • Selected Certificate: ${selectedCertStatus}`
                             : `${certificateSource} • Select a Certificate`}
                       </div>
-                      <div className="text-[11px] opacity-95 mt-0.5">{statusMessage}</div>
-                      {!bridgeRunning && (
+                      <div className="text-[11px] opacity-95 mt-0.5">
+                        {bridgeOffline ? bridgeOfflineMessage : statusMessage}
+                      </div>
+                      {bridgeOffline && (
                         <div className="text-[10px] mt-1 font-mono bg-white/80 border border-red-200 px-2 py-1 text-red-800">
-                          Run <strong>npm run dsc-bridge</strong> for discovery, then start the signing bridge and click{" "}
-                          <em>Detect Certificates</em>.
+                          Start <strong>Sikka DSC Bridge</strong> from the Start Menu, keep the token plugged in, then click{" "}
+                          <em>Check bridge</em>. Use Chrome or Edge and allow local network access if prompted.
                         </div>
                       )}
                     </div>
                   </div>
                   <span
                     className={`text-[9px] font-black uppercase px-2 py-0.5 border shrink-0 ${
-                      !bridgeRunning
+                      bridgeOffline
                         ? "bg-red-100 border-red-400 text-red-800"
                         : selectedCertStatus === "Valid"
                           ? "bg-emerald-100 border-emerald-400 text-emerald-800"
                           : "bg-amber-100 border-amber-400 text-amber-800"
                     }`}
                   >
-                    {!bridgeRunning
+                    {bridgeOffline
                       ? "BRIDGE OFFLINE"
                       : selectedCertStatus.toUpperCase()}
                   </span>

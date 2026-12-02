@@ -1,12 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { ObjectId } from 'mongodb';
 import { authenticateDscUser, formatIstDateTime, getActiveDb, recordDscAuditEntry } from '@/lib/dsc-auth';
+import { dscJsonError, dscMethodNotAllowed } from '@/lib/dsc-api-response';
 
 export async function GET(request: NextRequest) {
   try {
     const auth = await authenticateDscUser(request);
     if (!auth.ok) {
-      return NextResponse.json({ error: auth.error }, { status: auth.status });
+      return NextResponse.json({ success: false, error: auth.error }, { status: auth.status });
     }
 
     const searchParams = request.nextUrl.searchParams;
@@ -28,11 +29,8 @@ export async function GET(request: NextRequest) {
       .sort({ createdAt: -1 })
       .toArray();
     return NextResponse.json(logs);
-  } catch (err: any) {
-    return NextResponse.json(
-      { error: err.message || 'Failed to fetch DSC audit logs' },
-      { status: 500 }
-    );
+  } catch (error: unknown) {
+    return dscJsonError(error, 'Failed to fetch DSC audit logs.');
   }
 }
 
@@ -40,12 +38,21 @@ export async function POST(request: NextRequest) {
   try {
     const auth = await authenticateDscUser(request);
     if (!auth.ok) {
-      return NextResponse.json({ error: auth.error }, { status: auth.status });
+      return NextResponse.json({ success: false, error: auth.error }, { status: auth.status });
     }
 
-    const body = await request.json();
+    let body: Record<string, unknown>;
+    try {
+      body = await request.json();
+    } catch {
+      return NextResponse.json(
+        { success: false, error: 'Request body must contain valid JSON.' },
+        { status: 400 }
+      );
+    }
     const {
       invoiceId,
+      invoiceNumber,
       certificateHolder,
       certificateThumbprint,
       certificateSerialNumber,
@@ -54,24 +61,32 @@ export async function POST(request: NextRequest) {
       dscStatus,
     } = body;
 
-    if (!invoiceId) {
-      return NextResponse.json({ error: 'invoiceId is required.' }, { status: 400 });
+    if (!invoiceId && !invoiceNumber) {
+      return NextResponse.json(
+        { success: false, error: 'invoiceId or invoiceNumber is required.' },
+        { status: 400 }
+      );
     }
 
     const db = await getActiveDb();
-    const filter = ObjectId.isValid(invoiceId) ? { _id: new ObjectId(invoiceId) } : { id: invoiceId };
+    const invoiceKey = typeof invoiceId === 'string' ? invoiceId : '';
+    const filter: Record<string, unknown> = invoiceKey
+      ? (ObjectId.isValid(invoiceKey) ? { _id: new ObjectId(invoiceKey) } : { id: invoiceKey })
+      : { invoiceNumber: String(invoiceNumber) };
     const inv = await db.collection('sales_invoices').findOne(filter);
     if (!inv) {
-      return NextResponse.json({ error: 'Invoice not found.' }, { status: 404 });
+      return NextResponse.json({ success: false, error: 'Invoice not found.' }, { status: 404 });
     }
 
     const plantAuth = await authenticateDscUser(request, inv.plantId);
     if (!plantAuth.ok) {
-      return NextResponse.json({ error: plantAuth.error }, { status: plantAuth.status });
+      return NextResponse.json({ success: false, error: plantAuth.error }, { status: plantAuth.status });
     }
 
     const allowedFailureStatuses = ['Failed', 'Certificate Expired', 'Certificate Invalid'];
-    const targetStatus = allowedFailureStatuses.includes(dscStatus) ? dscStatus : 'Failed';
+    const targetStatus = allowedFailureStatuses.includes(String(dscStatus || ''))
+      ? String(dscStatus)
+      : 'Failed';
     const now = new Date();
     const istTime = formatIstDateTime(now);
     const reason = String(errorDetails || 'Digital signature operation failed.');
@@ -117,10 +132,18 @@ export async function POST(request: NextRequest) {
       customerCode: inv.billTo || '',
       plantId: inv.plantId,
       invoiceVersion: 1,
-      certificateHolder: certificateHolder || 'N/A',
-      certificateThumbprint: certificateThumbprint || '',
-      certificateSerialNumber: certificateSerialNumber || 'N/A',
-      certificateIssuer: certificateIssuer || 'N/A',
+      certificateHolder: typeof certificateHolder === 'string' && certificateHolder
+        ? certificateHolder
+        : 'N/A',
+      certificateThumbprint: typeof certificateThumbprint === 'string'
+        ? certificateThumbprint
+        : '',
+      certificateSerialNumber: typeof certificateSerialNumber === 'string' && certificateSerialNumber
+        ? certificateSerialNumber
+        : 'N/A',
+      certificateIssuer: typeof certificateIssuer === 'string'
+        ? certificateIssuer
+        : 'N/A',
       signingDate: now.toISOString(),
       signingDateFormatted: istTime,
       userId: auth.user.username,
@@ -141,10 +164,23 @@ export async function POST(request: NextRequest) {
       invoiceStatus,
       invoiceStatusUpdated,
     });
-  } catch (err: any) {
-    return NextResponse.json(
-      { error: err.message || 'Failed to record DSC failure audit entry' },
-      { status: 500 }
-    );
+  } catch (error: unknown) {
+    return dscJsonError(error, 'Failed to record DSC failure audit entry.');
   }
+}
+
+export async function PUT() {
+  return dscMethodNotAllowed('GET, POST');
+}
+
+export async function PATCH() {
+  return dscMethodNotAllowed('GET, POST');
+}
+
+export async function DELETE() {
+  return dscMethodNotAllowed('GET, POST');
+}
+
+export async function OPTIONS() {
+  return dscMethodNotAllowed('GET, POST');
 }

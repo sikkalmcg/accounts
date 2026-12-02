@@ -6,7 +6,7 @@
 GET {{baseUrl}}/health
 
 ### Signing requires the session id returned by the health request
-POST {{baseUrl}}/sign-pdf
+POST {{baseUrl}}/sign
 Content-Type: application/json
 X-Sikka-Dsc-Client: {{clientId}}
 X-Sikka-Bridge-Session: {{bridgeSessionId}}

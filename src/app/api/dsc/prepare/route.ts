@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { ObjectId } from 'mongodb';
 import { authenticateDscUser, getActiveDb } from '@/lib/dsc-auth';
 import { prepareInvoiceForHardwareSigning } from '@/lib/dsc-service';
+import { dscJsonError, dscMethodNotAllowed } from '@/lib/dsc-api-response';
 
 export async function POST(request: NextRequest) {
   try {
@@ -32,10 +33,27 @@ export async function POST(request: NextRequest) {
       name: auth.user.name,
     });
     return NextResponse.json(prepared);
-  } catch (error: any) {
-    return NextResponse.json(
-      { error: error.message || 'Unable to prepare invoice for DSC signing.' },
-      { status: 400 }
-    );
+  } catch (error: unknown) {
+    return dscJsonError(error, 'Unable to prepare invoice for DSC signing.', 400);
   }
+}
+
+export async function GET() {
+  return dscMethodNotAllowed('POST');
+}
+
+export async function PUT() {
+  return dscMethodNotAllowed('POST');
+}
+
+export async function PATCH() {
+  return dscMethodNotAllowed('POST');
+}
+
+export async function DELETE() {
+  return dscMethodNotAllowed('POST');
+}
+
+export async function OPTIONS() {
+  return dscMethodNotAllowed('POST');
 }

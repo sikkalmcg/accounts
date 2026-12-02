@@ -2,6 +2,7 @@ import { DscCertificate, DscSignatureMetadata } from './dsc-types';
 import { generateCryptographicSignedPdf, verifySignedPdfSignature } from './dsc-pdf-generator';
 import { formatIstDateTime, getActiveDb, recordDscAuditEntry, validateInvoiceDscEligibility } from './dsc-auth';
 import { ObjectId } from 'mongodb';
+import { getMongoClient } from './mongodb';
 
 export class DscSignatureVerificationError extends Error {
   constructor(
@@ -289,24 +290,7 @@ export async function finalizeHardwareSignedInvoice(
   const pdfData = `data:application/pdf;base64,${signedPdfBase64}`;
 
   // Update only DSC signature fields; never modify IRN, invoiceNumber, totals, or items.
-  const updateResult = await db.collection('sales_invoices').updateOne(
-    { ...filter, isDscSigned: { $ne: true } },
-    {
-      $set: {
-        isDscSigned: true,
-        dscStatus: 'Signed',
-        dscLastError: null,
-        dscSignature: finalMetadata,
-        signedPdfData: pdfData,
-        updatedAt: now,
-      },
-    }
-  );
-  if (updateResult.matchedCount === 0) {
-    throw new Error('Invoice was signed by another request before this signature could be saved.');
-  }
-
-  await recordDscAuditEntry({
+  const successAuditEntry = {
     invoiceId: resolvedId,
     invoiceNumber: invoice.invoiceNumber,
     customerCode: invoice.billTo || '',
@@ -330,7 +314,34 @@ export async function finalizeHardwareSignedInvoice(
     signatureFormat: finalMetadata.signatureFormat,
     status: 'Success',
     createdAt: finalMetadata.signedAt,
-  });
+  } satisfies Parameters<typeof recordDscAuditEntry>[0];
+
+  const session = (await getMongoClient()).startSession();
+  try {
+    await session.withTransaction(async () => {
+      const updateResult = await db.collection('sales_invoices').updateOne(
+        { ...filter, isDscSigned: { $ne: true }, dscStatus: { $ne: 'Signed' } },
+        {
+          $set: {
+            isDscSigned: true,
+            dscStatus: 'Signed',
+            dscLastError: null,
+            dscSignature: finalMetadata,
+            signedPdfData: pdfData,
+            updatedAt: now,
+          },
+        },
+        { session }
+      );
+      if (updateResult.matchedCount === 0) {
+        throw new Error('Invoice was signed by another request before this signature could be saved.');
+      }
+
+      await recordDscAuditEntry(successAuditEntry, session);
+    });
+  } finally {
+    await session.endSession();
+  }
 
   return {
     success: true,

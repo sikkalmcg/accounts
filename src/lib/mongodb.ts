@@ -8,7 +8,7 @@ declare global {
   var mongoClientPromise: Promise<MongoClient> | undefined;
 }
 
-export async function getDb(): Promise<Db> {
+export async function getMongoClient(): Promise<MongoClient> {
   if (!uri) throw new Error('MONGODB_URI is not configured. Add it to .env.local before starting the app.');
 
   if (!global.mongoClientPromise) {
@@ -25,5 +25,9 @@ export async function getDb(): Promise<Db> {
       });
   }
 
-  return (await global.mongoClientPromise).db(databaseName);
+  return global.mongoClientPromise;
+}
+
+export async function getDb(): Promise<Db> {
+  return (await getMongoClient()).db(databaseName);
 }

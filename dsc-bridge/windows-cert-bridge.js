@@ -6,18 +6,25 @@ const PORT = 17843;
 const VERSION = "1.0.0";
 const CERTIFICATE_SOURCE = "Windows Certificate Store";
 
+const configuredOrigins = process.env.DSC_ALLOWED_ORIGINS ||
+  "https://accounts.sikkaind.com,http://localhost:9002,http://127.0.0.1:9002";
 const allowedOrigins = new Set(
-  (process.env.DSC_ALLOWED_ORIGINS || "")
-    .split(",")
-    .map((origin) => origin.trim())
-    .filter(Boolean)
-    .map((origin) => {
-      try {
-        return new URL(origin).origin.toLowerCase();
-      } catch {
-        return origin.toLowerCase();
-      }
-    })
+  configuredOrigins.split(",").map((value) => {
+    const origin = value.trim();
+    const url = new URL(origin);
+    if (
+      origin.includes("*") ||
+      !["http:", "https:"].includes(url.protocol) ||
+      url.username ||
+      url.password ||
+      url.pathname !== "/" ||
+      url.search ||
+      url.hash
+    ) {
+      throw new Error("DSC_ALLOWED_ORIGINS must contain exact HTTP or HTTPS origins only.");
+    }
+    return url.origin.toLowerCase();
+  })
 );
 
 const powershellScript = String.raw`
@@ -53,13 +60,9 @@ function isAllowedOrigin(origin) {
   if (!origin) return true;
   try {
     const url = new URL(origin);
-    const normalizedOrigin = url.origin.toLowerCase();
-    return (
-      url.hostname.toLowerCase() === "localhost" ||
-      url.hostname === "127.0.0.1" ||
-      url.hostname === "::1" ||
-      allowedOrigins.has(normalizedOrigin)
-    );
+    return !url.username && !url.password &&
+      url.pathname === "/" && !url.search && !url.hash &&
+      allowedOrigins.has(url.origin.toLowerCase());
   } catch {
     return false;
   }
@@ -68,12 +71,18 @@ function isAllowedOrigin(origin) {
 function applyCors(request, response) {
   const origin = request.headers.origin;
   if (!isAllowedOrigin(origin)) return false;
+  response.setHeader("Vary", "Origin");
   if (origin) {
     response.setHeader("Access-Control-Allow-Origin", origin);
-    response.setHeader("Vary", "Origin");
   }
-  response.setHeader("Access-Control-Allow-Methods", "GET, OPTIONS");
-  response.setHeader("Access-Control-Allow-Headers", "Content-Type");
+  response.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
+  response.setHeader(
+    "Access-Control-Allow-Headers",
+    "Content-Type, Cache-Control, X-Sikka-Dsc-Client, X-Sikka-Bridge-Session"
+  );
+  if (request.method === "OPTIONS") {
+    response.setHeader("Access-Control-Allow-Private-Network", "true");
+  }
   return true;
 }
 
@@ -168,6 +177,10 @@ function sendJson(response, statusCode, body) {
 }
 
 const server = http.createServer(async (request, response) => {
+  if (request.headers.host !== `${HOST}:${PORT}`) {
+    sendJson(response, 403, { success: false, error: "Host is not allowed." });
+    return;
+  }
   if (!applyCors(request, response)) {
     sendJson(response, 403, { success: false, error: "Origin is not allowed." });
     return;

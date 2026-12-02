@@ -38,6 +38,92 @@ const LazySignedInvoicePdfPreview = dynamic(() => import("./SignedInvoicePdfPrev
   ),
 });
 
+function SignedInvoicePreviewPanel({
+  pdfData,
+  invoiceNumber,
+}: {
+  pdfData: string;
+  invoiceNumber: string;
+}) {
+  const [attempt, setAttempt] = useState(0);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [pdfObjectUrl, setPdfObjectUrl] = useState<string | null>(null);
+  const timeoutRef = useRef<number | null>(null);
+
+  const clearTimeoutRef = useCallback(() => {
+    if (timeoutRef.current !== null) {
+      window.clearTimeout(timeoutRef.current);
+      timeoutRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    setLoadError(null);
+    clearTimeoutRef();
+    timeoutRef.current = window.setTimeout(() => {
+      setLoadError("The signed PDF preview did not become ready. Retry or open the PDF in a new tab.");
+    }, 16000);
+    return clearTimeoutRef;
+  }, [pdfData, attempt, clearTimeoutRef]);
+
+  useEffect(() => {
+    if (!loadError) {
+      setPdfObjectUrl(null);
+      return;
+    }
+    const match = /^data:application\/pdf;base64,([A-Za-z0-9+/=\s]+)$/i.exec(pdfData);
+    if (!match) {
+      setPdfObjectUrl(null);
+      return;
+    }
+    try {
+      const binary = atob(match[1].replace(/\s/g, ""));
+      const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
+      const url = URL.createObjectURL(new Blob([bytes.buffer], { type: "application/pdf" }));
+      setPdfObjectUrl(url);
+      return () => URL.revokeObjectURL(url);
+    } catch {
+      setPdfObjectUrl(null);
+    }
+  }, [pdfData, loadError]);
+
+  if (loadError) {
+    return (
+      <div role="alert" className="flex h-full min-h-[240px] flex-col items-center justify-center gap-3 p-6 text-sm text-red-700">
+        <p>{loadError}</p>
+        <div className="flex items-center gap-4">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => {
+              clearTimeoutRef();
+              setLoadError(null);
+              setAttempt((value) => value + 1);
+            }}
+          >
+            Retry
+          </Button>
+          {pdfObjectUrl && (
+            <a href={pdfObjectUrl} target="_blank" rel="noopener noreferrer" className="font-semibold underline">
+              Open signed PDF in new tab
+            </a>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <LazySignedInvoicePdfPreview
+      key={`${invoiceNumber}-${attempt}`}
+      pdfData={pdfData}
+      invoiceNumber={invoiceNumber}
+      onPreviewSettled={clearTimeoutRef}
+    />
+  );
+}
+
 const getInitialDates = () => {
   const now = new Date();
   const past7 = new Date();
@@ -502,8 +588,10 @@ export default function VF03() {
   const [activeCert, setActiveCert] = useState<DscCertificate | null>(null);
   const [signingCapability, setSigningCapability] = useState<DscSigningCapability>({
     bridgeRunning: false,
+    certificateBridgeRunning: false,
     windowsStore: null,
-    message: "Windows DSC signing bridge is offline.",
+    message: "Signing bridge (port 17844) is not running on this PC. Start Sikka DSC Bridge, keep the token plugged in, then click Check bridge.",
+    certificateMessage: "Certificate bridge (port 17843) is not running on this PC. Start Sikka DSC Bridge, keep the token plugged in, then click Check bridge.",
   });
   const [signingInvoiceId, setSigningInvoiceId] = useState<string | null>(null);
   const signingInvoiceIdRef = useRef<string | null>(null);
@@ -511,13 +599,19 @@ export default function VF03() {
   const [auditInvoice, setAuditInvoice] = useState<any>(null);
   const [auditLogs, setAuditLogs] = useState<DscAuditLog[]>([]);
   const [isAuditLoading, setIsAuditLoading] = useState(false);
+  const [auditLoadError, setAuditLoadError] = useState<string | null>(null);
 
   const refreshDscTokenState = useCallback(async () => {
+    let capability: DscSigningCapability | null = null;
     try {
-      const [detection, capability] = await Promise.all([
-        detectLocalDscTokens(),
-        detectLocalDscSigningCapability(),
-      ]);
+      capability = await detectLocalDscSigningCapability();
+      setSigningCapability(capability);
+      if (!capability.certificateBridgeRunning) {
+        setActiveCert(null);
+        return;
+      }
+
+      const detection = await detectLocalDscTokens();
       const certs = detection.certificates || [];
       const savedId = getSavedDscCertificateId();
       const normalizedSaved = savedId?.replace(/\s/g, "").toUpperCase();
@@ -527,14 +621,17 @@ export default function VF03() {
         ) || null
         : null;
       setActiveCert(chosen);
-      setSigningCapability(capability);
     } catch {
       setActiveCert(null);
-      setSigningCapability({
-        bridgeRunning: false,
-        windowsStore: null,
-        message: "Windows DSC signing bridge is offline.",
-      });
+      if (!capability) {
+        setSigningCapability({
+          bridgeRunning: false,
+          certificateBridgeRunning: false,
+          windowsStore: null,
+          message: "Signing bridge (port 17844) is not running on this PC. Start Sikka DSC Bridge, keep the token plugged in, then click Check bridge.",
+          certificateMessage: "Certificate bridge (port 17843) is not running on this PC. Start Sikka DSC Bridge, keep the token plugged in, then click Check bridge.",
+        });
+      }
     }
   }, []);
 
@@ -625,6 +722,24 @@ export default function VF03() {
         };
       }
 
+      if (!signingCapability.certificateBridgeRunning) {
+        return {
+          status: "Pending",
+          eligible: false,
+          irnComplete: true,
+          reason: signingCapability.certificateMessage,
+        };
+      }
+
+      if (!signingCapability.bridgeRunning) {
+        return {
+          status: "Pending",
+          eligible: false,
+          irnComplete: true,
+          reason: signingCapability.message,
+        };
+      }
+
       if (!activeCert) {
         return {
           status:
@@ -670,14 +785,6 @@ export default function VF03() {
         };
       }
 
-      if (!signingCapability.bridgeRunning) {
-        return {
-          status: "Pending",
-          eligible: false,
-          irnComplete: true,
-          reason: "The Windows DSC signing bridge is offline. Start it in DSC Settings.",
-        };
-      }
       if (signingCapability.windowsStore === false) {
         return {
           status: "Pending",
@@ -765,17 +872,13 @@ export default function VF03() {
   const handleOpenAuditHistory = async (inv: any) => {
     setAuditInvoice(inv);
     setIsAuditLoading(true);
+    setAuditLoadError(null);
     try {
       const logs = await fetchDscAuditHistory(inv.invoiceNumber);
       setAuditLogs(logs);
     } catch (error: unknown) {
       setAuditLogs([]);
-      window.dispatchEvent(new CustomEvent("sap-status", {
-        detail: {
-          text: error instanceof Error ? error.message : "Could not load DSC audit history.",
-          isError: true,
-        },
-      }));
+      setAuditLoadError(error instanceof Error ? error.message : "Could not load DSC audit history.");
     } finally {
       setIsAuditLoading(false);
     }
@@ -1389,7 +1492,7 @@ export default function VF03() {
                             {!inv.isDscSigned && inv.dscStatus !== "Signed" && (
                               <Button
                                 size="sm"
-                                disabled={signingInvoiceId !== null}
+                                disabled={signingInvoiceId !== null || !dscState.eligible}
                                 onClick={() => void handleDirectDscSign(inv)}
                                 className="h-5 px-1.5 text-[9px] font-bold bg-blue-700 hover:bg-blue-800 text-white rounded-none uppercase cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                                 title={dscState.reason}
@@ -1534,7 +1637,7 @@ export default function VF03() {
                       return (
                         <Button
                           size="sm"
-                          disabled={signingInvoiceId !== null}
+                          disabled={signingInvoiceId !== null || !previewDsc.eligible}
                           onClick={() => void handleDirectDscSign(selectedInvoice)}
                           className="h-7 rounded-none bg-amber-600 hover:bg-amber-700 text-white gap-1.5 text-[10px] font-bold px-3 shadow-xs cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                           title={previewDsc.reason}
@@ -1583,7 +1686,7 @@ export default function VF03() {
               <div className="min-h-0 flex-1 overflow-auto bg-white" id="invoice-print-area">
                 {selectedInvoice.isDscSigned || selectedInvoice.dscStatus === "Signed" ? (
                   selectedInvoice.signedPdfData ? (
-                    <LazySignedInvoicePdfPreview
+                    <SignedInvoicePreviewPanel
                       pdfData={selectedInvoice.signedPdfData}
                       invoiceNumber={selectedInvoice.invoiceNumber}
                     />
@@ -1636,9 +1739,15 @@ export default function VF03() {
               <div className="py-10 text-center text-xs text-gray-500 flex items-center justify-center gap-2">
                 <Loader2 className="h-4 w-4 animate-spin" /> Loading DSC Audit History...
               </div>
+            ) : auditLoadError ? (
+              <div role="alert" className="py-10 text-center text-xs text-red-700">
+                {auditLoadError}
+              </div>
             ) : auditLogs.length === 0 ? (
               <div className="py-10 text-center text-xs text-gray-500">
-                No DSC signing attempts recorded for this invoice yet.
+                {auditInvoice?.isDscSigned || auditInvoice?.dscStatus === "Signed"
+                  ? "Signed (audit record not available)"
+                  : "No DSC signing attempts recorded for this invoice yet."}
               </div>
             ) : (
               <Table>

@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import { dscMethodNotAllowed } from '@/lib/dsc-api-response';
 
 const GONE_RESPONSE = {
   success: false,
@@ -15,4 +16,16 @@ export async function POST() {
 
 export async function DELETE() {
   return NextResponse.json(GONE_RESPONSE, { status: 410 });
+}
+
+export async function PUT() {
+  return dscMethodNotAllowed('GET, POST, DELETE');
+}
+
+export async function PATCH() {
+  return dscMethodNotAllowed('GET, POST, DELETE');
+}
+
+export async function OPTIONS() {
+  return dscMethodNotAllowed('GET, POST, DELETE');
 }

@@ -44,6 +44,7 @@ next-env.d.ts
 node_modules/
 dsc-token-bridge/bin/
 dsc-token-bridge/obj/
+dsc-token-bridge/publish/
 *.private.json
 .env
 .env.*

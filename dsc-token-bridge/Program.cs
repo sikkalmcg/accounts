@@ -1,5 +1,7 @@
 using System.Buffers;
 using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Security.Cryptography.Pkcs;
@@ -9,10 +11,21 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 
-const string bridgeUrl = "http://127.0.0.1:17844";
+const string certificateBridgeUrl = "http://127.0.0.1:17843";
+const string signingBridgeUrl = "http://127.0.0.1:17844";
 const string clientId = "Sikka-Accounts-VF03";
-const string bridgeVersion = "1.1.0";
+const string bridgeVersion = "1.2.0";
 const string smartCardKspName = "Microsoft Smart Card Key Storage Provider";
+var defaultAllowedOrigins = new[]
+{
+    "https://accounts.sikkaind.com",
+    "http://localhost:9002",
+    "http://127.0.0.1:9002"
+};
+var allowedOrigins = GetAllowedOrigins(defaultAllowedOrigins);
+var bridgeUrls = CanBindLoopbackPort(17843)
+    ? new[] { certificateBridgeUrl, signingBridgeUrl }
+    : new[] { signingBridgeUrl };
 var bridgeSessionId = Guid.NewGuid().ToString("N");
 using var currentProcess = Process.GetCurrentProcess();
 var processSessionId = currentProcess.SessionId;
@@ -26,18 +39,50 @@ if (RuntimeInformation.ProcessArchitecture != Architecture.X64)
 }
 
 var builder = WebApplication.CreateBuilder(args);
-builder.WebHost.UseUrls(bridgeUrl);
+builder.WebHost.UseUrls(bridgeUrls);
 builder.WebHost.ConfigureKestrel(options => options.Limits.MaxRequestBodySize = 64 * 1024 * 1024);
-builder.Services.AddCors(options => options.AddDefaultPolicy(policy => policy
-    .SetIsOriginAllowed(IsAllowedOrigin)
-    .AllowAnyHeader()
-    .AllowAnyMethod()));
 
 var app = builder.Build();
-app.UseCors();
+app.Use(async (context, next) =>
+{
+    var host = context.Request.Host;
+    if (!string.Equals(host.Host, "127.0.0.1", StringComparison.OrdinalIgnoreCase) ||
+        host.Port is not (17843 or 17844))
+    {
+        context.Response.StatusCode = StatusCodes.Status403Forbidden;
+        await context.Response.WriteAsJsonAsync(new { error = "Host is not allowed by the local DSC bridge." });
+        return;
+    }
+
+    var origin = context.Request.Headers.Origin.ToString();
+    if (!string.IsNullOrEmpty(origin) && !IsAllowedOrigin(origin, allowedOrigins))
+    {
+        context.Response.StatusCode = StatusCodes.Status403Forbidden;
+        await context.Response.WriteAsJsonAsync(new { error = "Origin is not allowed by the local DSC bridge." });
+        return;
+    }
+
+    context.Response.Headers["Vary"] = "Origin";
+    if (!string.IsNullOrEmpty(origin))
+    {
+        context.Response.Headers["Access-Control-Allow-Origin"] = origin;
+    }
+
+    if (HttpMethods.IsOptions(context.Request.Method))
+    {
+        context.Response.Headers["Access-Control-Allow-Methods"] = "GET, POST, DELETE, OPTIONS";
+        context.Response.Headers["Access-Control-Allow-Headers"] =
+            "Content-Type, Cache-Control, X-Sikka-Dsc-Client, X-Sikka-Bridge-Session";
+        context.Response.Headers["Access-Control-Allow-Private-Network"] = "true";
+        context.Response.StatusCode = StatusCodes.Status204NoContent;
+        return;
+    }
+
+    await next();
+});
 var pinStoreLock = new SemaphoreSlim(1, 1);
 
-app.MapGet("/health", () => Results.Ok(new
+app.MapGet("/health", (HttpContext context) => Results.Ok(new
 {
     success = true,
     service = "Sikka DSC Windows Certificate Store Signer",
@@ -48,10 +93,47 @@ app.MapGet("/health", () => Results.Ok(new
     processArchitecture = RuntimeInformation.ProcessArchitecture.ToString(),
     userInteractive = Environment.UserInteractive,
     sessionId = processSessionId,
-    port = 17844,
+    port = context.Request.Host.Port,
     certificateSource = "Windows Certificate Store",
     signing = new { windowsStore = true }
 }));
+
+app.MapGet("/certificates", (HttpContext context, bool? all) =>
+{
+    if (!IsAuthorizedBridgeRequest(context, clientId, bridgeSessionId))
+    {
+        return Results.Json(new { error = "Unauthorized local bridge request." }, statusCode: StatusCodes.Status401Unauthorized);
+    }
+
+    using var store = new X509Store(StoreName.My, StoreLocation.CurrentUser);
+    store.Open(OpenFlags.ReadOnly | OpenFlags.OpenExistingOnly);
+    var scannedAt = DateTimeOffset.UtcNow;
+    var certificates = new List<Dictionary<string, object?>>();
+    foreach (var certificate in store.Certificates)
+    {
+        using (certificate)
+        {
+            certificates.Add(AssessCertificate(certificate, scannedAt));
+        }
+    }
+
+    var allCertificates = certificates.ToArray();
+    var usableCertificates = allCertificates
+        .Where(certificate => certificate["usable"] is true)
+        .ToArray();
+    var includeAll = all == true;
+    return Results.Ok(new
+    {
+        success = true,
+        source = "Windows Certificate Store",
+        store = "CurrentUser\\My",
+        scannedAt = scannedAt.ToString("O"),
+        total = allCertificates.Length,
+        usableCount = usableCertificates.Length,
+        hiddenCount = allCertificates.Length - usableCertificates.Length,
+        certificates = includeAll ? allCertificates : usableCertificates
+    });
+});
 
 app.MapGet("/pin/status", async (HttpContext context, string? thumbprint) =>
 {
@@ -240,7 +322,7 @@ app.MapDelete("/pin", async (HttpContext context, string? certificateId) =>
     }
 });
 
-app.MapPost("/sign-pdf", async (HttpContext context) =>
+async Task<IResult> SignPreparedPdf(HttpContext context)
 {
     if (!IsAuthorizedBridgeRequest(context, clientId, bridgeSessionId))
     {
@@ -377,34 +459,119 @@ app.MapPost("/sign-pdf", async (HttpContext context) =>
         issuer = certificate.Issuer,
         signatureVerified = true
     });
-})
-.WithName("SignPreparedPdf")
-.WithSummary("Signs a prepared PDF using a Windows Certificate Store private key")
-.WithDescription("Signs the prepared PDF ByteRange with detached SHA-256 CMS and embeds the signature in the PDF.")
-.Produces(StatusCodes.Status200OK)
-.Produces(StatusCodes.Status400BadRequest)
-.Produces(StatusCodes.Status401Unauthorized)
-.Produces(StatusCodes.Status404NotFound);
+}
+
+app.MapPost("/sign", (Delegate)SignPreparedPdf)
+    .WithName("SignPreparedPdf")
+    .WithSummary("Signs a prepared PDF using a Windows Certificate Store private key")
+    .WithDescription("Signs the prepared PDF ByteRange with detached SHA-256 CMS and embeds the signature in the PDF.")
+    .Produces(StatusCodes.Status200OK)
+    .Produces(StatusCodes.Status400BadRequest)
+    .Produces(StatusCodes.Status401Unauthorized)
+    .Produces(StatusCodes.Status404NotFound);
+app.MapPost("/sign-pdf", (Delegate)SignPreparedPdf);
 
 app.Run();
 
 static IResult BadRequest(string message, string code) =>
     Results.Json(new { error = message, code }, statusCode: StatusCodes.Status400BadRequest);
 
-static bool IsAllowedOrigin(string origin)
+static bool CanBindLoopbackPort(int port)
 {
-    if (!Uri.TryCreate(origin, UriKind.Absolute, out var uri)) return false;
-    if (uri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase) ||
-        uri.Host.Equals("127.0.0.1", StringComparison.OrdinalIgnoreCase) ||
-        uri.Host.Equals("::1", StringComparison.OrdinalIgnoreCase))
+    try
     {
+        using var listener = new TcpListener(IPAddress.Loopback, port);
+        listener.Start();
         return true;
     }
+    catch (SocketException)
+    {
+        return false;
+    }
+}
 
-    var allowedOrigins = Environment.GetEnvironmentVariable("DSC_ALLOWED_ORIGINS");
-    return !string.IsNullOrWhiteSpace(allowedOrigins) &&
-        allowedOrigins.Split(',').Any(value =>
-            string.Equals(value.Trim(), origin, StringComparison.OrdinalIgnoreCase));
+static string[] GetAllowedOrigins(string[] defaults)
+{
+    var configured = Environment.GetEnvironmentVariable("DSC_ALLOWED_ORIGINS");
+    var origins = string.IsNullOrWhiteSpace(configured)
+        ? defaults
+        : configured.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+    return origins.Select(origin =>
+    {
+        if (origin.Contains('*') ||
+            !Uri.TryCreate(origin, UriKind.Absolute, out var uri) ||
+            (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps) ||
+            !string.IsNullOrEmpty(uri.UserInfo) ||
+            uri.AbsolutePath != "/" ||
+            !string.IsNullOrEmpty(uri.Query) ||
+            !string.IsNullOrEmpty(uri.Fragment))
+        {
+            throw new InvalidOperationException("DSC_ALLOWED_ORIGINS must contain exact HTTP or HTTPS origins only.");
+        }
+
+        return uri.GetLeftPart(UriPartial.Authority);
+    }).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+}
+
+static bool IsAllowedOrigin(string origin, string[] allowedOrigins)
+{
+    if (!Uri.TryCreate(origin, UriKind.Absolute, out var uri) ||
+        (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps) ||
+        !string.IsNullOrEmpty(uri.UserInfo) ||
+        uri.AbsolutePath != "/" ||
+        !string.IsNullOrEmpty(uri.Query) ||
+        !string.IsNullOrEmpty(uri.Fragment))
+    {
+        return false;
+    }
+
+    return allowedOrigins.Contains(uri.GetLeftPart(UriPartial.Authority), StringComparer.OrdinalIgnoreCase);
+}
+
+static Dictionary<string, object?> AssessCertificate(X509Certificate2 certificate, DateTimeOffset scannedAt)
+{
+    var validFrom = new DateTimeOffset(certificate.NotBefore.ToUniversalTime());
+    var validTo = new DateTimeOffset(certificate.NotAfter.ToUniversalTime());
+    var daysRemaining = (int)Math.Floor((validTo - scannedAt).TotalDays);
+    var keyUsageExtension = certificate.Extensions.OfType<X509KeyUsageExtension>().FirstOrDefault();
+    var keyUsage = keyUsageExtension?.KeyUsages.ToString()
+        .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) ?? [];
+    var reasons = new List<string>();
+    var warnings = new List<string>();
+    var expired = validTo < scannedAt;
+    var notYetValid = validFrom > scannedAt;
+    var selfSigned = string.Equals(certificate.Subject, certificate.Issuer, StringComparison.OrdinalIgnoreCase);
+    var hasPrivateKey = certificate.HasPrivateKey;
+    var allowsSigning = AllowsDigitalSigning(certificate);
+
+    if (expired) reasons.Add("Certificate has expired.");
+    if (notYetValid) reasons.Add("Certificate is not yet valid.");
+    if (selfSigned) reasons.Add("Certificate is self-signed.");
+    if (!hasPrivateKey) reasons.Add("Certificate has no accessible private key.");
+    if (!allowsSigning) reasons.Add("Certificate key usage does not permit digital signing.");
+    if (daysRemaining is >= 0 and <= 30) warnings.Add($"Certificate expires in {daysRemaining} day(s).");
+
+    var usable = reasons.Count == 0;
+    return new Dictionary<string, object?>
+    {
+        ["id"] = certificate.Thumbprint,
+        ["thumbprint"] = certificate.Thumbprint,
+        ["serialNumber"] = certificate.SerialNumber,
+        ["holder"] = certificate.GetNameInfo(X509NameType.SimpleName, false),
+        ["subject"] = certificate.Subject,
+        ["issuer"] = certificate.Issuer,
+        ["issuerName"] = certificate.GetNameInfo(X509NameType.SimpleName, true),
+        ["validFrom"] = validFrom.ToString("O", System.Globalization.CultureInfo.InvariantCulture),
+        ["validTo"] = validTo.ToString("O", System.Globalization.CultureInfo.InvariantCulture),
+        ["daysRemaining"] = daysRemaining,
+        ["keyUsage"] = keyUsage,
+        ["hasPrivateKey"] = hasPrivateKey,
+        ["selfSigned"] = selfSigned,
+        ["status"] = expired ? "expired" : usable ? "valid" : "invalid",
+        ["usable"] = usable,
+        ["reasons"] = reasons,
+        ["warnings"] = warnings
+    };
 }
 
 static bool IsAuthorizedBridgeRequest(HttpContext context, string expectedClientId, string expectedSessionId) =>
