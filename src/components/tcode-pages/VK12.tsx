@@ -2,14 +2,14 @@
 
 import { useState, useEffect, useCallback, useMemo } from "react";
 import { useDatabase, useCollection, useMemoDatabase, updateDocumentNonBlocking, deleteDocumentNonBlocking, addDocumentNonBlocking } from "@/database";
-import { collection, query, where, getDocs, orderBy, doc } from "@/database/mongo";
+import { collection, query, where, getDocs, orderBy, doc, updateDoc } from "@/database/mongo";
 import { Input } from "@/components/ui/input";
 import { SapDateInput } from "@/components/ui/sap-date-input";
 import { toSAPDate, toIsoDate } from "@/lib/date-utils";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Button } from "@/components/ui/button";
-import { Search, Trash2, Loader2, Pencil, ArrowUpDown, ChevronUp, ChevronDown, X, Save, AlertCircle, FileText, Eye, Download, ExternalLink } from "lucide-react";
+import { Search, Trash2, Loader2, Pencil, ArrowUpDown, ChevronUp, ChevronDown, X, Save, AlertCircle, FileText, Eye, Download, ExternalLink, Check } from "lucide-react";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter, DialogTrigger } from "@/components/ui/dialog";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import PlantMultiSelect from "./PlantMultiSelect";
@@ -37,6 +37,26 @@ type EditForm = {
   approvalFileName: string;
   createdBy: string;
   createdAt: string;
+};
+
+type CustomerUpdateResult = {
+  customerCode: string;
+  customerName: string;
+  updatedRecords: number;
+  failures: string[];
+};
+
+type CustomerUpdateSummary = {
+  selectedCount: number;
+  updatedCount: number;
+  failedCount: number;
+  customers: CustomerUpdateResult[];
+};
+
+const normalizeIdentityValue = (value: unknown) => String(value ?? "").trim().toUpperCase();
+const normalizeIdentityDate = (value: unknown) => {
+  const date = String(value ?? "").trim();
+  return toIsoDate(date) || date.slice(0, 10);
 };
 
 const getCurrentUserInfo = () => {
@@ -73,8 +93,15 @@ export default function VK12() {
   const [search, setSearch] = useState("");
   const [sortConfig, setSortConfig] = useState<{ key: string; direction: 'asc' | 'desc' } | null>(null);
   const [editing, setEditing] = useState<EditForm | null>(null);
+  const [editingSourceRecord, setEditingSourceRecord] = useState<any>(null);
+  const [pricingRecordOverrides, setPricingRecordOverrides] = useState<Record<string, any>>({});
   const [formErrors, setFormErrors] = useState<string[]>([]);
   const [saving, setSaving] = useState(false);
+  const [multipleCustomerMode, setMultipleCustomerMode] = useState(false);
+  const [selectedCustomerCodes, setSelectedCustomerCodes] = useState<string[]>([]);
+  const [customerSearch, setCustomerSearch] = useState("");
+  const [multiUpdateSummary, setMultiUpdateSummary] = useState<CustomerUpdateSummary | null>(null);
+  const [confirmMultiUpdate, setConfirmMultiUpdate] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<any>(null);
   const [deleting, setDeleting] = useState(false);
 
@@ -96,7 +123,7 @@ export default function VK12() {
   const { data: plants, isLoading: isPlantsLoading } = useCollection(plantsQuery);
 
   const customersQuery = useMemoDatabase(() => collection(db, "customers"), [db]);
-  const { data: customers } = useCollection(customersQuery);
+  const { data: customers, isLoading: isCustomersLoading, error: customersError } = useCollection(customersQuery);
 
   const materialsQuery = useMemoDatabase(() => collection(db, "materials"), [db]);
   const { data: materials } = useCollection(materialsQuery);
@@ -108,6 +135,20 @@ export default function VK12() {
     customers?.forEach(c => { map[c.customerId] = c; });
     return map;
   }, [customers]);
+
+  const visibleCustomers = useMemo(() => {
+    const searchTerm = customerSearch.trim().toLowerCase();
+    const availableCustomers = customers ?? [];
+    if (!searchTerm) return availableCustomers;
+    return availableCustomers.filter(customer =>
+      `${customer.customerId || ""} ${customer.name || ""}`.toLowerCase().includes(searchTerm)
+    );
+  }, [customers, customerSearch]);
+
+  const selectedCustomers = useMemo(() => selectedCustomerCodes.map(customerCode => {
+    const customer = (customers ?? []).find(c => normalizeIdentityValue(c.customerId) === normalizeIdentityValue(customerCode));
+    return { customerCode, customerName: customer?.name || "Customer name unavailable" };
+  }), [customers, selectedCustomerCodes]);
 
   const materialMap = useMemo(() => {
     const map: Record<string, any> = {};
@@ -179,7 +220,7 @@ export default function VK12() {
   const sortedData = useMemo(() => {
     if (!pricingRecords) return [];
 
-    let baseData = pricingRecords;
+    let baseData = pricingRecords.map(record => ({ ...record, ...pricingRecordOverrides[record.id] }));
     // Plant authorization filter
     if (!isAdmin && authorizedPlantIds.length > 0) {
       baseData = baseData.filter(r => {
@@ -221,7 +262,7 @@ export default function VK12() {
       if (aVal > bVal) return sortConfig.direction === 'asc' ? 1 : -1;
       return 0;
     });
-  }, [pricingRecords, isAdmin, authorizedPlantIds, selectedPlants, search, sortConfig, customerMap, materialMap]);
+  }, [pricingRecords, pricingRecordOverrides, isAdmin, authorizedPlantIds, selectedPlants, search, sortConfig, customerMap, materialMap]);
 
   const SortIcon = ({ column }: { column: string }) => {
     if (sortConfig?.key !== column) return <ArrowUpDown className="h-3 w-3 ml-1 opacity-30" />;
@@ -231,6 +272,12 @@ export default function VK12() {
   const openEdit = (record: any) => {
     const mat = materialMap[(record.materialCode || "").toUpperCase()];
     const recPlants = getRecordPlants(record);
+    setEditingSourceRecord(record);
+    setMultipleCustomerMode(false);
+    setSelectedCustomerCodes([]);
+    setCustomerSearch("");
+    setMultiUpdateSummary(null);
+    setConfirmMultiUpdate(false);
     setEditing({
       id: record.id,
       plantId: record.plantId || (recPlants[0] || ""),
@@ -307,11 +354,24 @@ export default function VK12() {
   const handleSave = async () => {
     if (!editing) return;
     const errs = validateForm();
+    if (multipleCustomerMode && selectedCustomerCodes.length === 0) {
+      errs.push("Select at least one customer to update");
+    }
     setFormErrors(errs);
     if (errs.length > 0) {
       window.dispatchEvent(new CustomEvent('sap-status', {
         detail: { text: `Validation Error: ${errs.length} issue(s) in the edit form`, isError: true }
       }));
+      return;
+    }
+
+    if (multipleCustomerMode && selectedCustomerCodes.length > 1) {
+      setConfirmMultiUpdate(true);
+      return;
+    }
+
+    if (multipleCustomerMode) {
+      await applyMultiCustomerUpdate();
       return;
     }
 
@@ -383,6 +443,108 @@ export default function VK12() {
         detail: { text: "Update failed: Database synchronization error", isError: true }
       }));
     } finally {
+      setSaving(false);
+    }
+  };
+
+  const applyMultiCustomerUpdate = async () => {
+    if (!editing || !editingSourceRecord) return;
+    setSaving(true);
+    setConfirmMultiUpdate(false);
+    setFormErrors([]);
+    const { userId, username } = getCurrentUserInfo();
+    const selectedPlantIds = editing.plantIds.length > 0 ? editing.plantIds : [editing.plantId].filter(Boolean);
+    const targetStatus = editing.status || "Active";
+    const payload = {
+      price: editing.price.trim().toUpperCase() === 'FIX' || !editing.price.trim() ? 'FIX' : (parseFloat(editing.price) || 0),
+      gstRate: Number(editing.gstRate) || 0,
+      status: targetStatus,
+      modifiedBy: username,
+      modifiedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    const summary: CustomerUpdateSummary = {
+      selectedCount: selectedCustomerCodes.length,
+      updatedCount: 0,
+      failedCount: 0,
+      customers: selectedCustomerCodes.map(customerCode => {
+        const customer = (customers ?? []).find(c => normalizeIdentityValue(c.customerId) === normalizeIdentityValue(customerCode));
+        return { customerCode, customerName: customer?.name || "Customer name unavailable", updatedRecords: 0, failures: [] };
+      }),
+    };
+
+    const source = editingSourceRecord;
+    const matchesSourceCondition = (record: any, customerCode: string, plantId: string) => {
+      const recordPlant = normalizeIdentityValue(record.plantId || getRecordPlants(record)[0] || "");
+      return normalizeIdentityValue(record.customerCode) === normalizeIdentityValue(customerCode)
+        && recordPlant === normalizeIdentityValue(plantId)
+        && normalizeIdentityValue(record.conditionType) === normalizeIdentityValue(source.conditionType)
+        && normalizeIdentityValue(record.keyCombination) === normalizeIdentityValue(source.keyCombination)
+        && normalizeIdentityValue(record.inventoryType) === normalizeIdentityValue(source.inventoryType)
+        && normalizeIdentityValue(record.documentType) === normalizeIdentityValue(source.documentType)
+        && normalizeIdentityValue(record.documentCategory) === normalizeIdentityValue(source.documentCategory)
+        && normalizeIdentityValue(record.materialCode) === normalizeIdentityValue(source.materialCode)
+        && normalizeIdentityDate(record.validFrom) === normalizeIdentityDate(source.validFrom)
+        && normalizeIdentityDate(record.validTo) === normalizeIdentityDate(source.validTo);
+    };
+
+    try {
+      const snapshot = await getDocs(collection(db, "pricing"));
+      const records = snapshot.docs.map(record => ({ id: record.id, ...record.data() }));
+      for (const result of summary.customers) {
+        for (const plantId of selectedPlantIds) {
+          const matches = records.filter(record => matchesSourceCondition(record, result.customerCode, plantId));
+          if (matches.length === 0) {
+            result.failures.push(`Plant ${plantId}: no matching existing rate master record; no record was created.`);
+            summary.failedCount += 1;
+            continue;
+          }
+          if (matches.length > 1) {
+            result.failures.push(`Plant ${plantId}: ${matches.length} matching records found; update skipped to avoid changing the wrong record.`);
+            summary.failedCount += 1;
+            continue;
+          }
+
+          const match = matches[0];
+          try {
+            await updateDoc(doc(db, "pricing", match.id), payload);
+            setPricingRecordOverrides(previous => ({
+              ...previous,
+              [match.id]: { ...previous[match.id], ...payload },
+            }));
+            result.updatedRecords += 1;
+            summary.updatedCount += 1;
+            postAuditLog({
+              userId,
+              username,
+              action: 'UPDATE_PRICING_RECORD',
+              settingName: `Pricing Rate ${editing.materialCode} for ${result.customerCode} (${plantId})`,
+              previousValue: JSON.stringify({ price: match.price, gstRate: match.gstRate, status: match.status }),
+              newValue: JSON.stringify({ ...payload, plantId }),
+            });
+          } catch (error) {
+            const message = error instanceof Error ? error.message : "Database update failed";
+            result.failures.push(`Plant ${plantId}: ${message}`);
+            summary.failedCount += 1;
+          }
+        }
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Unable to load current rate master records";
+      summary.customers.forEach(result => {
+        selectedPlantIds.forEach(plantId => {
+          result.failures.push(`Plant ${plantId}: update was not attempted because existing records could not be checked. ${message}`);
+          summary.failedCount += 1;
+        });
+      });
+    } finally {
+      setMultiUpdateSummary(summary);
+      window.dispatchEvent(new CustomEvent('sap-status', {
+        detail: {
+          text: `Multi-customer update complete: ${summary.selectedCount} customer(s) selected, ${summary.updatedCount} record(s) updated, ${summary.failedCount} update(s) failed.`,
+          isError: summary.failedCount > 0,
+        }
+      }));
       setSaving(false);
     }
   };
@@ -678,6 +840,24 @@ export default function VK12() {
               </div>
             )}
 
+            {multiUpdateSummary && (
+              <div className={`border px-3 py-2 text-[11px] ${multiUpdateSummary.failedCount ? "border-amber-300 bg-amber-50" : "border-emerald-300 bg-emerald-50"}`}>
+                <div className="font-bold">
+                  Total Customers Selected: {multiUpdateSummary.selectedCount} · Successfully Updated: {multiUpdateSummary.updatedCount} · Failed Updates: {multiUpdateSummary.failedCount}
+                </div>
+                <div className="mt-2 space-y-2">
+                  {multiUpdateSummary.customers.map(result => (
+                    <div key={result.customerCode} className="border-t border-gray-200 pt-1">
+                      <div className="font-semibold">{result.customerName} ({result.customerCode}) — {result.updatedRecords} record(s) updated</div>
+                      {result.failures.map((failure, index) => (
+                        <div key={`${result.customerCode}-${index}`} className="text-red-700">{failure}</div>
+                      ))}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
             {editing && (
               <>
               <div className="border border-[#b5c7de] rounded-sm overflow-hidden bg-[#f9f9f9]">
@@ -692,6 +872,7 @@ export default function VK12() {
                         onChange={updatePlantIds}
                         allowedPlantIds={allowedPlantIds}
                         isLoading={isPlantsLoading}
+                        disabled={multipleCustomerMode}
                         placeholder="Select Plant(s)..."
                       />
                     </div>
@@ -699,7 +880,7 @@ export default function VK12() {
                   <div className="flex items-center">
                     <label className="w-32 text-xs font-semibold text-gray-700 shrink-0">Inventory Type</label>
                     <div className="flex-1 min-w-0">
-                      <Select value={editing.inventoryType} onValueChange={v => updateField("inventoryType", v)}>
+                      <Select value={editing.inventoryType} onValueChange={v => updateField("inventoryType", v)} disabled={multipleCustomerMode}>
                         <SelectTrigger className="h-7 rounded-none border-gray-400 bg-white text-xs w-full focus:bg-[#fff9c4]"><SelectValue placeholder="Select Inventory Type" /></SelectTrigger>
                         <SelectContent>
                           <SelectItem value="Service Invoice">Service Invoice</SelectItem>
@@ -711,7 +892,7 @@ export default function VK12() {
                   <div className="flex items-center">
                     <label className="w-32 text-xs font-semibold text-gray-700 shrink-0">Document Type</label>
                     <div className="flex-1 min-w-0">
-                      <Select value={editing.documentType} onValueChange={v => updateField("documentType", v)}>
+                      <Select value={editing.documentType} onValueChange={v => updateField("documentType", v)} disabled={multipleCustomerMode}>
                         <SelectTrigger className="h-7 rounded-none border-gray-400 bg-white text-xs w-full focus:bg-[#fff9c4]"><SelectValue placeholder="Select Document Type" /></SelectTrigger>
                         <SelectContent>
                           {availableDocumentTypes.map(type => <SelectItem key={type} value={type}>{type}</SelectItem>)}
@@ -725,7 +906,7 @@ export default function VK12() {
                   <div className="flex items-center">
                     <label className="w-32 text-xs font-semibold text-gray-700 shrink-0">Charge Type</label>
                     <div className="flex-1 min-w-0">
-                      <Select value={editing.documentCategory} onValueChange={v => updateField("documentCategory", v)}>
+                      <Select value={editing.documentCategory} onValueChange={v => updateField("documentCategory", v)} disabled={multipleCustomerMode}>
                         <SelectTrigger className="h-7 rounded-none border-gray-400 bg-white text-xs w-full focus:bg-[#fff9c4]"><SelectValue placeholder="Select Charge Type" /></SelectTrigger>
                         <SelectContent>
                           {availableCategories.map(cat => <SelectItem key={cat} value={cat}>{cat}</SelectItem>)}
@@ -736,21 +917,148 @@ export default function VK12() {
                       </Select>
                     </div>
                   </div>
-                  <div className="flex items-center">
+                  <div className={`flex items-center ${multipleCustomerMode ? "md:col-span-2 items-start" : ""}`}>
                     <label className="w-32 text-xs font-semibold text-gray-700 shrink-0">Customer Code <span className="text-red-500">*</span></label>
                     <div className="flex-1 min-w-0">
-                      <Select value={editing.customerCode} onValueChange={v => updateField("customerCode", v)}>
-                        <SelectTrigger className="h-7 rounded-none border-gray-400 bg-white text-xs w-full focus:bg-[#fff9c4]"><SelectValue placeholder="Select Customer" /></SelectTrigger>
-                        <SelectContent>{customers?.map(c => <SelectItem key={c.id} value={c.customerId}>{c.customerId} - {c.name}</SelectItem>)}</SelectContent>
-                      </Select>
+                      <div className="space-y-1">
+                        <label className="flex items-center gap-1.5 text-[10px] text-gray-600">
+                          <input
+                            type="checkbox"
+                            checked={multipleCustomerMode}
+                            onChange={event => {
+                              const enabled = event.target.checked;
+                              setMultipleCustomerMode(enabled);
+                              setCustomerSearch("");
+                              setMultiUpdateSummary(null);
+                              setSelectedCustomerCodes(enabled && editing.customerCode ? [editing.customerCode] : []);
+                            }}
+                          />
+                          Apply updates to multiple customers
+                        </label>
+                        {!multipleCustomerMode ? (
+                          <Select value={editing.customerCode} onValueChange={v => updateField("customerCode", v)}>
+                            <SelectTrigger className="h-7 rounded-none border-gray-400 bg-white text-xs w-full focus:bg-[#fff9c4]"><SelectValue placeholder="Select Customer" /></SelectTrigger>
+                            <SelectContent>{customers?.map(c => <SelectItem key={c.id} value={c.customerId}>{c.customerId} - {c.name}</SelectItem>)}</SelectContent>
+                          </Select>
+                        ) : (
+                          <div className="border border-gray-300 bg-white">
+                            <Input
+                              value={customerSearch}
+                              onChange={event => setCustomerSearch(event.target.value)}
+                              placeholder="Search customer code or name"
+                              className="h-7 rounded-none border-0 border-b border-gray-200 text-[11px]"
+                            />
+                            <div className="flex items-center justify-between border-b border-gray-200 px-2 py-1 text-[10px]">
+                              <span className="font-bold text-gray-600">{selectedCustomerCodes.length} selected</span>
+                              <div className="flex gap-2">
+                                <button
+                                  type="button"
+                                  className="font-bold text-blue-700 disabled:text-gray-400"
+                                  disabled={visibleCustomers.length === 0}
+                                  onClick={() => setSelectedCustomerCodes(previous => {
+                                    const selected = new Set(previous.map(normalizeIdentityValue));
+                                    return [...previous, ...visibleCustomers
+                                      .filter(customer => !selected.has(normalizeIdentityValue(customer.customerId)))
+                                      .map(customer => customer.customerId)];
+                                  })}
+                                >
+                                  Select All
+                                </button>
+                                <button
+                                  type="button"
+                                  className="font-bold text-red-600 disabled:text-gray-400"
+                                  disabled={selectedCustomerCodes.length === 0}
+                                  onClick={() => setSelectedCustomerCodes([])}
+                                >
+                                  Clear Selection
+                                </button>
+                              </div>
+                            </div>
+                            <div className="max-h-32 overflow-y-auto p-1">
+                              {visibleCustomers.length === 0 ? (
+                                <div className="px-2 py-2 text-center text-[10px] text-gray-500">
+                                  {customersError
+                                    ? `Unable to load customers: ${customersError.message}`
+                                    : isCustomersLoading
+                                      ? "Loading customers..."
+                                      : customers?.length
+                                        ? "No customers match your search."
+                                        : NO_MASTER_RECORDS_MESSAGE}
+                                </div>
+                              ) : visibleCustomers.map(customer => {
+                                const selected = selectedCustomerCodes.some(code => normalizeIdentityValue(code) === normalizeIdentityValue(customer.customerId));
+                                const toggleCustomer = () => setSelectedCustomerCodes(previous =>
+                                  selected
+                                    ? previous.filter(code => normalizeIdentityValue(code) !== normalizeIdentityValue(customer.customerId))
+                                    : [...previous, customer.customerId]
+                                );
+                                return (
+                                  <div
+                                    key={customer.id}
+                                    role="checkbox"
+                                    aria-checked={selected}
+                                    tabIndex={0}
+                                    className="flex cursor-pointer items-center gap-2 px-2 py-1 text-[10px] hover:bg-blue-50"
+                                    onClick={event => {
+                                      event.preventDefault();
+                                      event.stopPropagation();
+                                      toggleCustomer();
+                                    }}
+                                    onKeyDown={event => {
+                                      if (event.key === " " || event.key === "Enter") {
+                                        event.preventDefault();
+                                        toggleCustomer();
+                                      }
+                                    }}
+                                  >
+                                    <span aria-hidden="true" className={`flex h-3.5 w-3.5 items-center justify-center border ${selected ? "border-blue-600 bg-blue-600 text-white" : "border-gray-400 bg-white"}`}>
+                                      {selected && <Check className="h-3 w-3" />}
+                                    </span>
+                                    <span className="font-bold text-gray-800">{customer.customerId}</span>
+                                    <span className="truncate text-gray-600">{customer.name}</span>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                            {selectedCustomers.length > 0 && (
+                              <div className="border-t border-gray-200 p-2">
+                                <div className="mb-1 text-[10px] font-bold uppercase text-gray-600">Selected Customer Codes</div>
+                                <div className="flex flex-wrap gap-1">
+                                  {selectedCustomers.map(customer => (
+                                    <span key={customer.customerCode} className="inline-flex items-center gap-1 rounded-sm border border-blue-200 bg-blue-50 px-1.5 py-0.5 text-[10px]">
+                                      <span className="font-bold">{customer.customerCode}</span>
+                                      <span className="text-gray-600">{customer.customerName}</span>
+                                      <button
+                                        type="button"
+                                        aria-label={`Remove ${customer.customerCode}`}
+                                        className="font-bold text-red-600"
+                                        onClick={() => setSelectedCustomerCodes(previous =>
+                                          previous.filter(code => normalizeIdentityValue(code) !== normalizeIdentityValue(customer.customerCode))
+                                        )}
+                                      >
+                                        ×
+                                      </button>
+                                    </span>
+                                  ))}
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        )}
+                        {multipleCustomerMode && (
+                          <div className="text-[10px] text-amber-700">
+                            Only matching existing records are updated. Condition details and validity dates are preserved; customers without an exact match are reported as failed.
+                          </div>
+                        )}
+                      </div>
                     </div>
                   </div>
                   <div className="flex items-center">
                     <label className="w-32 text-xs font-semibold text-gray-700 shrink-0">Validity From/To <span className="text-red-500">*</span></label>
                     <div className="flex-1 min-w-0 flex items-center gap-2">
-                      <SapDateInput value={editing.validFrom} onChange={v => updateField("validFrom", v)} className="h-7 border border-gray-400 rounded-none bg-white text-xs flex-1" placeholder="DD-MMM-YYYY" />
+                      <SapDateInput value={editing.validFrom} onChange={v => updateField("validFrom", v)} disabled={multipleCustomerMode} className="h-7 border border-gray-400 rounded-none bg-white text-xs flex-1" placeholder="DD-MMM-YYYY" />
                       <span className="text-gray-500 text-xs font-bold shrink-0">to</span>
-                      <SapDateInput value={editing.validTo} onChange={v => updateField("validTo", v)} className="h-7 border border-gray-400 rounded-none bg-white text-xs flex-1" placeholder="DD-MMM-YYYY" />
+                      <SapDateInput value={editing.validTo} onChange={v => updateField("validTo", v)} disabled={multipleCustomerMode} className="h-7 border border-gray-400 rounded-none bg-white text-xs flex-1" placeholder="DD-MMM-YYYY" />
                     </div>
                   </div>
                 </div>
@@ -762,7 +1070,7 @@ export default function VK12() {
                   <div className="flex items-center">
                     <label className="w-32 text-xs font-semibold text-gray-700 shrink-0">Material Code <span className="text-red-500">*</span></label>
                     <div className="flex-1 min-w-0">
-                      <Select value={editing.materialCode} onValueChange={handleMaterialChange}>
+                      <Select value={editing.materialCode} onValueChange={handleMaterialChange} disabled={multipleCustomerMode}>
                         <SelectTrigger className="h-7 rounded-none border-gray-400 bg-white text-xs w-full focus:bg-[#fff9c4]"><SelectValue placeholder="Select Material" /></SelectTrigger>
                         <SelectContent>{materials?.map(m => <SelectItem key={m.id} value={m.materialCode || m.productName}>{m.materialCode || m.productName}</SelectItem>)}</SelectContent>
                       </Select>
@@ -834,7 +1142,7 @@ export default function VK12() {
                           </div>
                         </DialogContent>
                       </Dialog>
-                      <Button variant="ghost" size="icon" className="h-6 w-6 text-red-500" onClick={() => { updateField("approvalFile", ""); updateField("approvalFileName", ""); }}><X className="h-3 w-3" /></Button>
+                      <Button variant="ghost" size="icon" disabled={multipleCustomerMode} className="h-6 w-6 text-red-500" onClick={() => { updateField("approvalFile", ""); updateField("approvalFileName", ""); }}><X className="h-3 w-3" /></Button>
                     </div>
                   ) : (
                     <span className="text-[10px] font-bold text-gray-400 uppercase">No attachment available</span>
@@ -849,11 +1157,33 @@ export default function VK12() {
             <Button variant="outline" onClick={() => setEditing(null)} className="h-7 rounded-none text-[11px] font-bold">Cancel</Button>
             <Button onClick={handleSave} disabled={saving} className="h-7 rounded-none text-[11px] font-bold gap-1.5">
               {saving && <Loader2 className="h-3 w-3 animate-spin" />}
-              {saving ? "SAVING..." : "Save Changes"}
+              {saving ? "SAVING..." : multipleCustomerMode ? "Update Selected Customers" : "Save Changes"}
             </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <AlertDialog open={confirmMultiUpdate} onOpenChange={setConfirmMultiUpdate}>
+        <AlertDialogContent className="max-w-md rounded-sm">
+          <AlertDialogHeader>
+            <AlertDialogTitle>Confirm Multi-Customer Rate Update</AlertDialogTitle>
+            <AlertDialogDescription className="text-[12px] leading-relaxed">
+              Apply the edited rate, tax rate, and status to matching existing records for {selectedCustomerCodes.length} selected customer(s)?
+              Customers without one exact matching condition record will be reported as failed. No records will be created, and validity dates and condition details will remain unchanged.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={saving} className="h-8 rounded-none text-[11px] font-bold">Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              disabled={saving}
+              onClick={() => { void applyMultiCustomerUpdate(); }}
+              className="h-8 rounded-none text-[11px] font-bold"
+            >
+              Apply Updates
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
       
       {/* Extend Validity Dialog */}
       <Dialog open={!!extendValidityTarget} onOpenChange={(open) => { if (!open) setExtendValidityTarget(null); }}>

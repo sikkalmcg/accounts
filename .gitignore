@@ -39,3 +39,12 @@ next-env.d.ts
 
 .genkit/*
 .env*
+.next/
+.next.stale-*/
+node_modules/
+dsc-token-bridge/bin/
+dsc-token-bridge/obj/
+*.private.json
+.env
+.env.*
+!.env.example

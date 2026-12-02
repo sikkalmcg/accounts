@@ -76,14 +76,64 @@ export const openInvoicePrint = (invoiceNo: string, elementId: string) => {
             #invoice-print-area { width: 100% !important; max-width: none !important; margin: 0 !important; padding: 0 !important; }
             .invoice-container { margin: 0 !important; border: none !important; }
             .watermark-text { opacity: 0.1 !important; color: #dc2626 !important; }
+            img.qr-code-image, .qr-container img {
+              image-rendering: -webkit-optimize-contrast !important;
+              image-rendering: crisp-edges !important;
+              image-rendering: pixelated !important;
+              -ms-interpolation-mode: nearest-neighbor !important;
+              display: block !important;
+              max-width: 100% !important;
+              max-height: 100% !important;
+              object-fit: contain !important;
+            }
+            .qr-container {
+              width: 140px !important;
+              height: 140px !important;
+              background-color: #ffffff !important;
+              padding: 8px !important;
+              box-sizing: border-box !important;
+            }
           }
           body { font-family: 'Inter', sans-serif; }
           table { width: 100%; border-collapse: collapse; }
           th, td { border: 1px solid #000; padding: 4px 6px; }
+          img.qr-code-image, .qr-container img {
+            image-rendering: -webkit-optimize-contrast;
+            image-rendering: crisp-edges;
+            image-rendering: pixelated;
+            -ms-interpolation-mode: nearest-neighbor;
+            max-width: 100%;
+            max-height: 100%;
+            object-fit: contain;
+          }
+          .qr-container {
+            width: 140px !important;
+            height: 140px !important;
+            background-color: #ffffff !important;
+            padding: 8px !important;
+            box-sizing: border-box !important;
+          }
         </style>
       </head>
-      <body onload="window.print(); window.close();">
+      <body>
         <div id="invoice-print-area">${content}</div>
+        <script>
+          window.addEventListener('load', function() {
+            var imgs = Array.from(document.images);
+            Promise.all(imgs.map(function(img) {
+              if (img.complete) return Promise.resolve();
+              return new Promise(function(resolve) {
+                img.onload = resolve;
+                img.onerror = resolve;
+              });
+            })).then(function() {
+              setTimeout(function() {
+                window.print();
+                window.close();
+              }, 300);
+            });
+          });
+        </script>
       </body>
     </html>
   `);

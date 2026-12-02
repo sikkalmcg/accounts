@@ -9,10 +9,10 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
-import Image from "next/image";
 import { toSAPDate } from "@/lib/date-utils";
 import { cn } from "@/lib/utils";
 import { getRecordPlantIds } from "@/lib/plant-master";
+import InvoiceCompanyHeader from "./InvoiceCompanyHeader";
 
 // Utility to convert number to Indian words
 function numberToWords(num: number): string {
@@ -175,14 +175,64 @@ export default function VF11() {
                 #print-wrapper { width: 100% !important; margin: 0 !important; padding: 0 !important; } 
                 .invoice-container { margin: 0 !important; border: none !important; }
                 .watermark-text { opacity: 0.1 !important; color: #dc2626 !important; }
+                img.qr-code-image, .qr-container img {
+                  image-rendering: -webkit-optimize-contrast !important;
+                  image-rendering: crisp-edges !important;
+                  image-rendering: pixelated !important;
+                  -ms-interpolation-mode: nearest-neighbor !important;
+                  display: block !important;
+                  max-width: 100% !important;
+                  max-height: 100% !important;
+                  object-fit: contain !important;
+                }
+                .qr-container {
+                  width: 140px !important;
+                  height: 140px !important;
+                  background-color: #ffffff !important;
+                  padding: 8px !important;
+                  box-sizing: border-box !important;
+                }
               }
               body { font-family: 'Inter', sans-serif; }
               table { width: 100%; border-collapse: collapse; }
               th, td { border: 1px solid #000; padding: 4px 6px; }
+              img.qr-code-image, .qr-container img {
+                image-rendering: -webkit-optimize-contrast;
+                image-rendering: crisp-edges;
+                image-rendering: pixelated;
+                -ms-interpolation-mode: nearest-neighbor;
+                max-width: 100%;
+                max-height: 100%;
+                object-fit: contain;
+              }
+              .qr-container {
+                width: 140px !important;
+                height: 140px !important;
+                background-color: #ffffff !important;
+                padding: 8px !important;
+                box-sizing: border-box !important;
+              }
             </style>
           </head>
-          <body onload="window.print(); window.close();">
+          <body>
             <div id="print-wrapper">${content}</div>
+            <script>
+              window.addEventListener('load', function() {
+                var imgs = Array.from(document.images);
+                Promise.all(imgs.map(function(img) {
+                  if (img.complete) return Promise.resolve();
+                  return new Promise(function(resolve) {
+                    img.onload = resolve;
+                    img.onerror = resolve;
+                  });
+                })).then(function() {
+                  setTimeout(function() {
+                    window.print();
+                    window.close();
+                  }, 300);
+                });
+              });
+            </script>
           </body>
         </html>
       `);
@@ -230,23 +280,31 @@ const firm = invoice.snapshotFirm || firms?.find(f => getRecordPlantIds(f).inclu
         )}
         <div className="relative z-10 flex-1 flex flex-col">
           <div className="flex justify-between items-start mb-4">
-            <div className="flex gap-4 items-start">
-              {firm?.logoData ? (
-                <div className="w-16 h-16 relative border border-gray-200"><Image src={firm.logoData} alt="Logo" fill className="object-contain" /></div>
-              ) : (
-                <div className="w-16 h-16 bg-gray-100 flex items-center justify-center font-bold text-gray-400">LOGO</div>
-              )}
-              <div className="leading-tight">
-                <h1 className="text-sm font-black uppercase mb-1">{firm?.name || "SIKKA INDUSTRIES AND LOGISTICS"}</h1>
-                <p className="max-w-xs">{firm?.address || "GHAZIABAD 201009"}</p>
-                <p className="font-bold mt-1 uppercase">GSTIN: {firm?.gstin} | PAN: {firm?.pan}</p>
-                <p>State: {firm?.state?.toUpperCase()} ({firm?.stateCode})</p>
-              </div>
-            </div>
-            <div className="text-right">
-              <h2 className="text-[10px] font-bold uppercase mb-4">{copyLabel}</h2>
-              <div className="w-20 h-20 bg-gray-50 border border-black ml-auto flex items-center justify-center">
-                 {invoice.qrData ? <div className="relative w-full h-full"><Image src={invoice.qrData} alt="QR" fill className="object-contain" /></div> : <span className="text-[8px] text-gray-400 text-center px-1 uppercase font-bold opacity-30">QR Area</span>}
+            <InvoiceCompanyHeader
+              firm={firm}
+              fallbackAddress="GHAZIABAD 201009"
+            />
+            <div className="text-right flex flex-col items-end">
+              <h2 className="text-[10px] font-bold uppercase mb-2">{copyLabel}</h2>
+              <div className="w-[140px] h-[140px] bg-white border border-gray-300 ml-auto flex items-center justify-center p-2 qr-container box-border overflow-hidden">
+                 {invoice.qrData ? (
+                   <img
+                     src={invoice.qrData}
+                     alt="e-Invoice QR Code"
+                     className="qr-code-image w-full h-full object-contain aspect-square select-none"
+                     style={{
+                       imageRendering: "pixelated",
+                       display: "block",
+                       margin: "0 auto",
+                       maxWidth: "100%",
+                       maxHeight: "100%",
+                     }}
+                     loading="eager"
+                     decoding="sync"
+                   />
+                 ) : (
+                   <span className="text-[8px] text-gray-400 text-center px-1 uppercase font-bold opacity-30">QR Area</span>
+                 )}
               </div>
             </div>
           </div>

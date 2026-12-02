@@ -1,9 +1,9 @@
 "use client";
 
-import { useState, useMemo, useEffect, useCallback } from "react";
+import { useState, useMemo, useEffect, useCallback, useRef } from "react";
 import { useDatabase, useCollection, useMemoDatabase, updateDocumentNonBlocking } from "@/database";
 import { collection, query, where, getDocs, doc } from "@/database/mongo";
-import { Search, Loader2, QrCode, FileEdit, Trash2, AlertTriangle, Lock, Save, RotateCcw, ArrowLeft, FileText } from "lucide-react";
+import { Search, Loader2, QrCode, FileEdit, Trash2, AlertTriangle, Lock, Save, RotateCcw, ArrowLeft, FileText, Upload, Check } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -50,6 +50,63 @@ export default function IRN02() {
     ackDate: "",
     qrData: "",
   });
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const [isDragging, setIsDragging] = useState(false);
+
+  const handleProcessImageFile = useCallback((file: File) => {
+    if (!file || !file.type.startsWith("image/")) {
+      window.dispatchEvent(new CustomEvent('sap-status', {
+        detail: { text: "Error: Please upload a valid QR code image file (PNG, JPEG, WebP, SVG)", isError: true }
+      }));
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = (ev) => {
+      const dataUrl = ev.target?.result as string;
+      if (dataUrl) {
+        setIrnData(prev => ({ ...prev, qrData: dataUrl }));
+        window.dispatchEvent(new CustomEvent('sap-status', {
+          detail: { text: "Original QR Code image preserved and loaded successfully", isError: false }
+        }));
+      }
+    };
+    reader.readAsDataURL(file);
+  }, []);
+
+  const handleQrPaste = useCallback((e: React.ClipboardEvent | ClipboardEvent) => {
+    const clipboard = e.clipboardData;
+    if (!clipboard) return;
+
+    const items = Array.from(clipboard.items || []);
+    for (const item of items) {
+      if (item.type.indexOf("image") !== -1 || item.kind === "file") {
+        const file = item.getAsFile();
+        if (file && file.type.startsWith("image/")) {
+          e.preventDefault();
+          handleProcessImageFile(file);
+          return;
+        }
+      }
+    }
+
+    const files = Array.from(clipboard.files || []);
+    for (const file of files) {
+      if (file.type.startsWith("image/")) {
+        e.preventDefault();
+        handleProcessImageFile(file);
+        return;
+      }
+    }
+
+    const pastedText = clipboard.getData("text")?.trim();
+    if (pastedText && pastedText.startsWith("data:image/")) {
+      e.preventDefault();
+      setIrnData(prev => ({ ...prev, qrData: pastedText }));
+      window.dispatchEvent(new CustomEvent('sap-status', {
+        detail: { text: "Original QR Code Data URL loaded successfully", isError: false }
+      }));
+    }
+  }, [handleProcessImageFile]);
 
   // 5. Master Data
   const plantsQuery = useMemoDatabase(() => collection(db, "plants"), [db]);
@@ -88,6 +145,21 @@ export default function IRN02() {
     const diffHours = (now - genTime) / (1000 * 60 * 60);
     return diffHours > 24;
   }, [editingInvoice, isAdmin]);
+
+  useEffect(() => {
+    if (!editingInvoice || isLockedByTime) return;
+    const onWindowPaste = (e: ClipboardEvent) => {
+      const target = e.target as HTMLElement;
+      const isInput = target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA');
+      const hasImage = Array.from(e.clipboardData?.items || []).some(it => it.type.startsWith('image/'));
+      if (isInput && !hasImage) return;
+
+      handleQrPaste(e);
+    };
+
+    window.addEventListener('paste', onWindowPaste);
+    return () => window.removeEventListener('paste', onWindowPaste);
+  }, [editingInvoice, isLockedByTime, handleQrPaste]);
 
   const allowedPlantIds = useMemo(() => {
     if (isAdmin) return undefined;
@@ -433,45 +505,95 @@ const firm = firms?.find((f) => getRecordPlantIds(f).includes(editingInvoice.pla
                 </div>
               </div>
             </div>
-            <div className="border border-[#b5c7de] rounded-sm overflow-hidden bg-white">
-              <div className="bg-[#dae8f5] px-3 py-1 border-b border-[#b5c7de] text-[12px] font-bold text-gray-700">QR Image Control</div>
+            <div className="border border-[#b5c7de] rounded-sm overflow-hidden bg-white flex flex-col">
+              <div className="bg-[#dae8f5] px-3 py-1 border-b border-[#b5c7de] text-[12px] font-bold text-gray-700 flex items-center justify-between">
+                <span className="flex items-center gap-1.5"><QrCode className="h-4 w-4 text-blue-900" /> QR Code Image</span>
+                {irnData.qrData && (
+                  <span className="text-[10px] text-emerald-700 font-bold bg-emerald-50 px-2 py-0.5 border border-emerald-200 rounded-sm flex items-center gap-1">
+                    <Check className="h-3 w-3" /> Master Preserved
+                  </span>
+                )}
+              </div>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="image/*"
+                className="hidden"
+                disabled={isLockedByTime}
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (file) handleProcessImageFile(file);
+                  e.target.value = "";
+                }}
+              />
               <div
-                onPaste={(e) => {
+                onPaste={handleQrPaste}
+                onDragOver={(e) => { if (!isLockedByTime) { e.preventDefault(); setIsDragging(true); } }}
+                onDragLeave={() => setIsDragging(false)}
+                onDrop={(e) => {
                   if (isLockedByTime) return;
-                  const items = e.clipboardData.items;
-                  for (const item of Array.from(items)) {
-                    if (item.type.indexOf("image") !== -1) {
-                      const reader = new FileReader();
-                      reader.onload = (ev) => setIrnData((prev) => ({ ...prev, qrData: ev.target?.result as string }));
-                      reader.readAsDataURL(item.getAsFile()!);
-                    }
-                  }
+                  e.preventDefault();
+                  setIsDragging(false);
+                  const file = e.dataTransfer.files?.[0];
+                  if (file) handleProcessImageFile(file);
                 }}
                 className={cn(
-                  "h-48 m-4 border-2 border-dashed border-gray-300 flex flex-col items-center justify-center relative group",
-                  isLockedByTime ? "bg-gray-100 cursor-not-allowed" : "bg-gray-50"
+                  "m-3 border-2 border-dashed rounded-sm flex flex-col items-center justify-center relative min-h-[190px] transition-colors",
+                  isLockedByTime ? "bg-gray-100 cursor-not-allowed border-gray-300" : isDragging ? "border-blue-500 bg-blue-50/50" : "border-gray-300 bg-white"
                 )}
               >
                 {irnData.qrData ? (
-                  <>
-                    <Image src={irnData.qrData} alt="QR" fill className="object-contain p-2" />
+                  <div className="flex flex-col items-center justify-center p-2 w-full h-full">
+                    <div className="w-[140px] h-[140px] bg-white p-1.5 border border-gray-200 rounded-sm shadow-sm flex items-center justify-center">
+                      <img
+                        src={irnData.qrData}
+                        alt="Original QR Code"
+                        className="w-full h-full object-contain aspect-square select-none"
+                        style={{ imageRendering: "pixelated" }}
+                      />
+                    </div>
                     {!isLockedByTime && (
-                      <div className="absolute inset-0 bg-black/20 opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity">
+                      <div className="mt-2 flex items-center gap-2">
                         <Button
-                          onClick={() => setIrnData({ ...irnData, qrData: "" })}
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          onClick={() => fileInputRef.current?.click()}
+                          className="h-6 text-[10px] rounded-none gap-1 font-bold"
+                        >
+                          <Upload className="h-3 w-3" /> Replace Image
+                        </Button>
+                        <Button
+                          type="button"
                           size="sm"
                           variant="destructive"
-                          className="h-7 rounded-none gap-2"
+                          onClick={() => setIrnData(prev => ({ ...prev, qrData: "" }))}
+                          className="h-6 text-[10px] rounded-none gap-1 font-bold"
                         >
-                          <Trash2 className="h-3.5 w-3.5" /> Remove QR
+                          <Trash2 className="h-3 w-3" /> Remove
                         </Button>
                       </div>
                     )}
-                  </>
+                    <p className="text-[9px] text-gray-500 mt-1 font-medium">Original image & scan data preserved 1:1</p>
+                  </div>
                 ) : (
-                  <div className="text-gray-400 text-center">
-                    <QrCode className="h-10 w-10 mx-auto opacity-20" />
-                    <p className="text-[10px] uppercase font-bold">{isLockedByTime ? "Record Locked" : "Ctrl+V to update QR"}</p>
+                  <div
+                    onClick={() => { if (!isLockedByTime) fileInputRef.current?.click(); }}
+                    className={cn(
+                      "p-4 text-center flex flex-col items-center justify-center w-full h-full transition-colors",
+                      isLockedByTime ? "cursor-not-allowed" : "cursor-pointer hover:bg-gray-50/80"
+                    )}
+                  >
+                    <QrCode className="h-10 w-10 text-gray-400 mb-2 stroke-[1.5]" />
+                    <p className="text-[11px] font-bold text-gray-700 uppercase">
+                      {isLockedByTime ? "Record Locked" : "Click to upload or drag & drop"}
+                    </p>
+                    {!isLockedByTime && (
+                      <>
+                        <p className="text-[10px] text-blue-700 font-semibold mt-0.5">or press Ctrl+V to paste QR code image</p>
+                        <p className="text-[9px] text-gray-400 mt-2 italic">Preserves exact pixels & encoding without modification</p>
+                      </>
+                    )}
                   </div>
                 )}
               </div>

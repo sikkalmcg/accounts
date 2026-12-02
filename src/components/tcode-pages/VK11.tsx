@@ -2,7 +2,7 @@
 
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { useDatabase, addDocumentNonBlocking, useCollection, useMemoDatabase } from "@/database";
-import { collection, serverTimestamp } from "@/database/mongo";
+import { collection, getDocs, serverTimestamp } from "@/database/mongo";
 import { format } from "date-fns";
 import { INPUT_DATE_FORMAT, toIsoDate } from "@/lib/date-utils";
 import { Input } from "@/components/ui/input";
@@ -10,7 +10,7 @@ import { SapDateInput } from "@/components/ui/sap-date-input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Button } from "@/components/ui/button";
-import { Plus, Trash2, Upload, CheckCircle2, FileText, Eye, X, ExternalLink, FileSpreadsheet, AlertCircle } from "lucide-react";
+import { Plus, Trash2, Upload, Check, CheckCircle2, FileText, Eye, X, ExternalLink, FileSpreadsheet, AlertCircle } from "lucide-react";
 import { Dialog, DialogContent, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import PlantMultiSelect from "./PlantMultiSelect";
 import { getRecordPlantIds, NO_MASTER_RECORDS_MESSAGE } from "@/lib/plant-master";
@@ -67,6 +67,38 @@ const getRecordPlants = (record: any): string[] => {
   return record.plantId ? [record.plantId] : [];
 };
 
+type CustomerSaveResult = {
+  customerCode: string;
+  customerName: string;
+  createdRecords: number;
+  failures: string[];
+};
+
+type CustomerSaveSummary = {
+  selectedCount: number;
+  createdCount: number;
+  failedCount: number;
+  customers: CustomerSaveResult[];
+};
+
+const normalizeRecordDate = (value: unknown) => {
+  const date = String(value ?? "").trim();
+  return toIsoDate(date) || date.slice(0, 10);
+};
+
+const pricingRecordKey = (record: any) => [
+  normalize(record.conditionType || "PR00"),
+  normalize(record.keyCombination || "Customer/Material"),
+  normalize(record.plantId || getRecordPlants(record)[0] || ""),
+  normalize(record.customerCode || ""),
+  normalize(record.materialCode || ""),
+  normalize(record.inventoryType || ""),
+  normalize(record.documentType || ""),
+  normalize(record.documentCategory || ""),
+  normalizeRecordDate(record.validFrom),
+  normalizeRecordDate(record.validTo),
+].join("|");
+
 export default function VK11() {
   const db = useDatabase();
   const [header, setHeader] = useState({
@@ -83,6 +115,10 @@ export default function VK11() {
   const [rows, setRows] = useState<RateRow[]>([newRow(getDefaultValidFrom(), "9999-12-31")]);
   const [errors, setErrors] = useState<Record<string, string[]>>({});
   const [loading, setLoading] = useState(false);
+  const [multipleCustomerMode, setMultipleCustomerMode] = useState(false);
+  const [selectedCustomerCodes, setSelectedCustomerCodes] = useState<string[]>([]);
+  const [customerSearch, setCustomerSearch] = useState("");
+  const [customerSaveSummary, setCustomerSaveSummary] = useState<CustomerSaveSummary | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const bulkFileInputRef = useRef<HTMLInputElement>(null);
 
@@ -113,7 +149,7 @@ export default function VK11() {
   const plantsQuery = useMemoDatabase(() => collection(db, "plants"), [db]);
   const { data: plants } = useCollection(plantsQuery);
   const customersQuery = useMemoDatabase(() => collection(db, "customers"), [db]);
-  const { data: customers } = useCollection(customersQuery);
+  const { data: customers, isLoading: isCustomersLoading, error: customersError } = useCollection(customersQuery);
   const materialsQuery = useMemoDatabase(() => collection(db, "materials"), [db]);
   const { data: materials } = useCollection(materialsQuery);
   const billingTypesQuery = useMemoDatabase(() => collection(db, "billing_types"), [db]);
@@ -177,6 +213,23 @@ export default function VK11() {
     if (header.plantIds.length === 0) return customers;
     return customers?.filter(c => getRecordPlantIds(c).some(p => header.plantIds.includes(p))) || [];
   }, [customers, header.plantIds]);
+
+  const visibleCustomers = useMemo(() => {
+    const search = customerSearch.trim().toLowerCase();
+    const availableCustomers = filteredCustomers ?? [];
+    if (!search) return availableCustomers;
+    return availableCustomers.filter(customer =>
+      `${customer.customerId || ""} ${customer.name || ""}`.toLowerCase().includes(search)
+    );
+  }, [filteredCustomers, customerSearch]);
+
+  const selectedCustomers = useMemo(() => selectedCustomerCodes.map(customerCode => {
+    const customer = (customers ?? []).find(c => normalize(c.customerId) === normalize(customerCode));
+    return {
+      customerCode,
+      customerName: customer?.name || "Customer name unavailable",
+    };
+  }), [customers, selectedCustomerCodes]);
 
   const updateHeaderValidFrom = (val: string) => {
     setHeader(prev => ({ ...prev, validFrom: val }));
@@ -280,7 +333,8 @@ export default function VK11() {
   }, [rows]);
 
   const handleExecute = useCallback(async () => {
-    if (header.plantIds.length === 0 || !header.inventoryType || !header.customerCode) {
+    const customerCodes = multipleCustomerMode ? selectedCustomerCodes : [header.customerCode].filter(Boolean);
+    if (header.plantIds.length === 0 || !header.inventoryType || customerCodes.length === 0) {
       window.dispatchEvent(new CustomEvent('sap-status', {
         detail: { text: "Validation Error: At least one Plant, Inventory Type and Customer are mandatory", isError: true }
       }));
@@ -307,34 +361,102 @@ export default function VK11() {
 
     setLoading(true);
     try {
-      const docs: any[] = [];
-      for (const plantId of header.plantIds) {
-        for (const row of rows) {
-          docs.push({
-            conditionType: "PR00",
-            keyCombination: "Customer/Material",
-            plantId,
-            customerCode: header.customerCode,
-            materialCode: row.materialCode.trim(),
-            materialName: row.materialName,
-            hsnSac: row.hsnSac,
-            uom: row.uom,
-            status: row.status || "Active",
-            documentType: header.documentType,
-            documentCategory: header.documentCategory,
-            inventoryType: header.inventoryType,
-            price: row.price.trim().toUpperCase() === 'FIX' || !row.price.trim() ? 'FIX' : (Number(row.price) || 0),
-            gstRate: row.gstRate !== "" ? Number(row.gstRate) : Number((materials?.find(m => (m.materialCode || "").toUpperCase() === row.materialCode.trim().toUpperCase() || (m.productName || "").toUpperCase() === row.materialCode.trim().toUpperCase()))?.gstRate) || 0,
-            currency: "INR",
-            validFrom: row.validFrom || header.validFrom,
-            validTo: row.validTo || header.validTo,
-            approvalFile: header.approvalFile,
-            approvalFileName: header.approvalFileName,
-            createdAt: serverTimestamp(),
-          });
+      const buildDocsForCustomer = (customerCode: string) => {
+        const docs: any[] = [];
+        for (const plantId of header.plantIds) {
+          for (const row of rows) {
+            docs.push({
+              conditionType: "PR00",
+              keyCombination: "Customer/Material",
+              plantId,
+              customerCode,
+              materialCode: row.materialCode.trim(),
+              materialName: row.materialName,
+              hsnSac: row.hsnSac,
+              uom: row.uom,
+              status: row.status || "Active",
+              documentType: header.documentType,
+              documentCategory: header.documentCategory,
+              inventoryType: header.inventoryType,
+              price: row.price.trim().toUpperCase() === 'FIX' || !row.price.trim() ? 'FIX' : (Number(row.price) || 0),
+              gstRate: row.gstRate !== "" ? Number(row.gstRate) : Number((materials?.find(m => (m.materialCode || "").toUpperCase() === row.materialCode.trim().toUpperCase() || (m.productName || "").toUpperCase() === row.materialCode.trim().toUpperCase()))?.gstRate) || 0,
+              currency: "INR",
+              validFrom: row.validFrom || header.validFrom,
+              validTo: row.validTo || header.validTo,
+              approvalFile: header.approvalFile,
+              approvalFileName: header.approvalFileName,
+              createdAt: serverTimestamp(),
+            });
+          }
         }
+        return docs;
+      };
+
+      if (multipleCustomerMode) {
+        const summary: CustomerSaveSummary = {
+          selectedCount: customerCodes.length,
+          createdCount: 0,
+          failedCount: 0,
+          customers: customerCodes.map(customerCode => {
+            const customer = (customers ?? []).find(c => normalize(c.customerId) === normalize(customerCode));
+            return { customerCode, customerName: customer?.name || "Customer name unavailable", createdRecords: 0, failures: [] };
+          }),
+        };
+        let existingRecords: any[];
+        try {
+          const snapshot = await getDocs(collection(db, "pricing"));
+          existingRecords = snapshot.docs.map(doc => doc.data());
+        } catch (error) {
+          const message = error instanceof Error ? error.message : "Unable to check existing condition records";
+          summary.customers.forEach(result => {
+            result.failures.push(`No records were saved because duplicate checking failed: ${message}`);
+            summary.failedCount += buildDocsForCustomer(result.customerCode).length;
+          });
+          setCustomerSaveSummary(summary);
+          window.dispatchEvent(new CustomEvent('sap-status', {
+            detail: { text: `Could not check for duplicate conditions. No records were saved. ${message}`, isError: true }
+          }));
+          return false;
+        }
+
+        const existingKeys = new Set(existingRecords.map(pricingRecordKey));
+        for (const result of summary.customers) {
+          for (const docData of buildDocsForCustomer(result.customerCode)) {
+            const key = pricingRecordKey(docData);
+            if (existingKeys.has(key)) {
+              result.failures.push(`${docData.materialCode} at plant ${docData.plantId}: a condition record already exists for this customer, condition type, and validity.`);
+              summary.failedCount += 1;
+              continue;
+            }
+            try {
+              await addDocumentNonBlocking(collection(db, "pricing"), docData);
+              existingKeys.add(key);
+              result.createdRecords += 1;
+              summary.createdCount += 1;
+            } catch (error) {
+              const message = error instanceof Error ? error.message : "Save failed";
+              result.failures.push(`${docData.materialCode} at plant ${docData.plantId}: ${message}`);
+              summary.failedCount += 1;
+            }
+          }
+        }
+
+        setCustomerSaveSummary(summary);
+        const statusText = summary.failedCount > 0
+          ? `Created ${summary.createdCount} condition record(s); ${summary.failedCount} record(s) failed. See customer-wise results.`
+          : `Successfully created ${summary.createdCount} condition record(s) for ${summary.selectedCount} customer(s).`;
+        window.dispatchEvent(new CustomEvent('sap-status', {
+          detail: { text: statusText, isError: summary.failedCount > 0 }
+        }));
+        if (summary.failedCount === 0) {
+          setRows([newRow(header.validFrom, header.validTo)]);
+          setErrors({});
+          setHeader(prev => ({ ...prev, approvalFile: "", approvalFileName: "" }));
+        }
+        return summary.failedCount === 0;
       }
 
+      const docs = buildDocsForCustomer(customerCodes[0]);
       await Promise.all(docs.map(docData => addDocumentNonBlocking(collection(db, "pricing"), docData)));
 
       window.dispatchEvent(new CustomEvent('sap-status', {
@@ -342,6 +464,7 @@ export default function VK11() {
       }));
       setRows([newRow(header.validFrom, header.validTo)]);
       setErrors({});
+      setCustomerSaveSummary(null);
       setHeader(prev => ({
         ...prev,
         approvalFile: "",
@@ -356,7 +479,7 @@ export default function VK11() {
     } finally {
       setLoading(false);
     }
-  }, [header, rows, validateRows, db, materials]);
+  }, [header, rows, validateRows, db, materials, multipleCustomerMode, selectedCustomerCodes, customers]);
 
   useEffect(() => {
     const onExecute = () => {
@@ -492,7 +615,11 @@ export default function VK11() {
                 <PlantMultiSelect
                   plants={plants}
                   selected={header.plantIds}
-                  onChange={(ids) => setHeader({ ...header, plantIds: ids, documentType: "", documentCategory: "", customerCode: "" })}
+                  onChange={(ids) => {
+                    setHeader({ ...header, plantIds: ids, documentType: "", documentCategory: "", customerCode: "" });
+                    setSelectedCustomerCodes([]);
+                    setCustomerSaveSummary(null);
+                  }}
                   isLoading={!plants}
                   placeholder="Select Plant(s)..."
                 />
@@ -536,18 +663,149 @@ export default function VK11() {
                 </Select>
               </div>
             </div>
-            <div className="sap-selection-row">
+            <div className={multipleCustomerMode ? "sap-selection-row col-span-2 items-start" : "sap-selection-row"}>
               <label className="sap-label">Customer *</label>
-              <div className="sap-input-wrapper max-w-[200px]">
-                <Select value={header.customerCode} onValueChange={(val) => setHeader({ ...header, customerCode: val })} disabled={header.plantIds.length === 0}>
-                  <SelectTrigger className="h-6 rounded-none border-gray-400 bg-white text-xs px-1.5 focus:bg-[#fff9c4]"><SelectValue placeholder="Select Customer" /></SelectTrigger>
-                  <SelectContent>
-                    {filteredCustomers?.map(c => <SelectItem key={c.id} value={c.customerId}>{c.customerId} - {c.name}</SelectItem>)}
-                    {header.plantIds.length > 0 && (filteredCustomers?.length || 0) === 0 && (
-                      <div className="px-2 py-3 text-center text-[10px] font-bold text-red-500">{NO_MASTER_RECORDS_MESSAGE}</div>
+              <div className="sap-input-wrapper max-w-[360px] space-y-1">
+                <label className="flex items-center gap-1.5 text-[10px] text-gray-600">
+                  <input
+                    type="checkbox"
+                    checked={multipleCustomerMode}
+                    disabled={header.plantIds.length === 0}
+                    onChange={(event) => {
+                      const enabled = event.target.checked;
+                      setMultipleCustomerMode(enabled);
+                      setCustomerSearch("");
+                      setCustomerSaveSummary(null);
+                      if (enabled) setSelectedCustomerCodes(header.customerCode ? [header.customerCode] : []);
+                    }}
+                  />
+                  Create for multiple customers
+                </label>
+                {!multipleCustomerMode ? (
+                  <Select
+                    value={header.customerCode}
+                    onValueChange={(val) => {
+                      setHeader({ ...header, customerCode: val });
+                      setCustomerSaveSummary(null);
+                    }}
+                    disabled={header.plantIds.length === 0}
+                  >
+                    <SelectTrigger className="h-6 rounded-none border-gray-400 bg-white text-xs px-1.5 focus:bg-[#fff9c4]"><SelectValue placeholder="Select Customer" /></SelectTrigger>
+                    <SelectContent>
+                      {filteredCustomers?.map(c => <SelectItem key={c.id} value={c.customerId}>{c.customerId} - {c.name}</SelectItem>)}
+                      {customersError && <div className="px-2 py-2 text-center text-[10px] font-bold text-red-600">Unable to load customers: {customersError.message}</div>}
+                      {header.plantIds.length > 0 && (filteredCustomers?.length || 0) === 0 && (
+                        <div className="px-2 py-3 text-center text-[10px] font-bold text-red-500">{isCustomersLoading ? "Loading customers..." : NO_MASTER_RECORDS_MESSAGE}</div>
+                      )}
+                    </SelectContent>
+                  </Select>
+                ) : (
+                  <div className="border border-gray-300 bg-white">
+                    <Input
+                      value={customerSearch}
+                      onChange={(event) => setCustomerSearch(event.target.value)}
+                      placeholder="Search customer code or name"
+                      className="h-7 rounded-none border-0 border-b border-gray-200 text-[11px]"
+                    />
+                    <div className="flex items-center justify-between border-b border-gray-200 px-2 py-1 text-[10px]">
+                      <span className="font-bold text-gray-600">{selectedCustomerCodes.length} selected</span>
+                      <div className="flex gap-2">
+                        <button
+                          type="button"
+                          className="font-bold text-blue-700 disabled:text-gray-400"
+                          disabled={visibleCustomers.length === 0}
+                          onClick={() => setSelectedCustomerCodes(previous => {
+                            const selected = new Set(previous.map(normalize));
+                            return [...previous, ...visibleCustomers
+                              .filter(customer => !selected.has(normalize(customer.customerId)))
+                              .map(customer => customer.customerId)];
+                          })}
+                        >
+                          Select All
+                        </button>
+                        <button
+                          type="button"
+                          className="font-bold text-red-600 disabled:text-gray-400"
+                          disabled={selectedCustomerCodes.length === 0}
+                          onClick={() => setSelectedCustomerCodes([])}
+                        >
+                          Clear Selection
+                        </button>
+                      </div>
+                    </div>
+                    <div className="max-h-32 overflow-y-auto p-1">
+                      {visibleCustomers.length === 0 ? (
+                        <div className="px-2 py-2 text-center text-[10px] text-gray-500">
+                          {customersError
+                            ? `Unable to load customers: ${customersError.message}`
+                            : isCustomersLoading
+                              ? "Loading customers..."
+                              : filteredCustomers?.length
+                                ? "No customers match your search."
+                                : header.plantIds.length
+                                  ? NO_MASTER_RECORDS_MESSAGE
+                                  : "Select a plant first."}
+                        </div>
+                      ) : visibleCustomers.map(customer => {
+                        const selected = selectedCustomerCodes.some(code => normalize(code) === normalize(customer.customerId));
+                        const toggleCustomer = () => setSelectedCustomerCodes(previous =>
+                          selected
+                            ? previous.filter(code => normalize(code) !== normalize(customer.customerId))
+                            : [...previous, customer.customerId]
+                        );
+                        return (
+                          <div
+                            key={customer.id}
+                            role="checkbox"
+                            aria-checked={selected}
+                            tabIndex={0}
+                            className="flex cursor-pointer items-center gap-2 px-2 py-1 text-[10px] hover:bg-blue-50"
+                            onClick={event => {
+                              event.preventDefault();
+                              event.stopPropagation();
+                              toggleCustomer();
+                            }}
+                            onKeyDown={event => {
+                              if (event.key === " " || event.key === "Enter") {
+                                event.preventDefault();
+                                toggleCustomer();
+                              }
+                            }}
+                          >
+                            <span aria-hidden="true" className={`flex h-3.5 w-3.5 items-center justify-center border ${selected ? "border-blue-600 bg-blue-600 text-white" : "border-gray-400 bg-white"}`}>
+                              {selected && <Check className="h-3 w-3" />}
+                            </span>
+                            <span className="font-bold text-gray-800">{customer.customerId}</span>
+                            <span className="truncate text-gray-600">{customer.name}</span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                    {selectedCustomers.length > 0 && (
+                      <div className="border-t border-gray-200 p-2">
+                        <div className="mb-1 text-[10px] font-bold uppercase text-gray-600">Selected customers</div>
+                        <div className="flex flex-wrap gap-1">
+                          {selectedCustomers.map(customer => (
+                            <span key={customer.customerCode} className="inline-flex items-center gap-1 rounded-sm border border-blue-200 bg-blue-50 px-1.5 py-0.5 text-[10px]">
+                              <span className="font-bold">{customer.customerCode}</span>
+                              <span className="text-gray-600">{customer.customerName}</span>
+                              <button
+                                type="button"
+                                aria-label={`Remove ${customer.customerCode}`}
+                                className="font-bold text-red-600"
+                                onClick={() => setSelectedCustomerCodes(previous =>
+                                  previous.filter(code => normalize(code) !== normalize(customer.customerCode))
+                                )}
+                              >
+                                ×
+                              </button>
+                            </span>
+                          ))}
+                        </div>
+                      </div>
                     )}
-                  </SelectContent>
-                </Select>
+                  </div>
+                )}
               </div>
             </div>
 
@@ -574,6 +832,24 @@ export default function VK11() {
 
           </div>
         </div>
+
+        {customerSaveSummary && (
+          <div className={`border px-3 py-2 text-[11px] ${customerSaveSummary.failedCount ? "border-amber-300 bg-amber-50" : "border-emerald-300 bg-emerald-50"}`}>
+            <div className="font-bold">
+              Selected Customers: {customerSaveSummary.selectedCount} · Records Created: {customerSaveSummary.createdCount} · Failed Records: {customerSaveSummary.failedCount}
+            </div>
+            <div className="mt-2 space-y-2">
+              {customerSaveSummary.customers.map(result => (
+                <div key={result.customerCode} className="border-t border-gray-200 pt-1">
+                  <div className="font-semibold">{result.customerName} ({result.customerCode}) — {result.createdRecords} created</div>
+                  {result.failures.map((failure, index) => (
+                    <div key={`${result.customerCode}-${index}`} className="text-red-700">{failure}</div>
+                  ))}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
 
         <div className="border border-[#b5c7de] rounded-sm overflow-hidden bg-white">
           <div className="bg-[#dae8f5] px-3 py-0.5 border-b border-[#b5c7de] flex items-center justify-between">
