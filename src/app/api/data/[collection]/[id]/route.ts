@@ -28,19 +28,6 @@ async function processSalesInvoiceSecurity(db: any, id: string, data: any): Prom
   data.snapshotBillTo = original.snapshotBillTo;
   data.snapshotShipTo = original.snapshotShipTo;
 
-  if (original.isDscSigned) {
-    // Once digitally signed with DSC, signature status and metadata are permanently locked
-    data.isDscSigned = true;
-    data.dscStatus = 'Signed';
-    data.dscSignature = original.dscSignature;
-    data.signedPdfData = original.signedPdfData;
-  } else {
-    // Prevent generic data endpoint from forging DSC signed state
-    delete data.isDscSigned;
-    delete data.dscSignature;
-    delete data.signedPdfData;
-  }
-
   if (Array.isArray(data.items)) {
     const origItems = original.items || [];
     if (data.items.length !== origItems.length) {
@@ -184,9 +171,6 @@ async function processSalesInvoiceSecurity(db: any, id: string, data: any): Prom
 export async function PATCH(request: NextRequest, { params }: { params: Promise<{ collection: string; id: string }> }) {
   const { collection, id } = await params;
   if (!valid(collection)) return NextResponse.json({ error: 'Invalid collection' }, { status: 400 });
-  if (collection === 'dsc_audit_logs') {
-    return NextResponse.json({ error: 'DSC audit logs are immutable and cannot be modified.' }, { status: 403 });
-  }
   const data = roundObjectNumbers(await request.json());
   delete data.id;
   delete data._id;
@@ -211,9 +195,6 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
 export async function PUT(request: NextRequest, { params }: { params: Promise<{ collection: string; id: string }> }) {
   const { collection, id } = await params;
   if (!valid(collection)) return NextResponse.json({ error: 'Invalid collection' }, { status: 400 });
-  if (collection === 'dsc_audit_logs') {
-    return NextResponse.json({ error: 'DSC audit logs are immutable and cannot be modified.' }, { status: 403 });
-  }
   const data = roundObjectNumbers(await request.json());
   delete data.id;
   delete data._id;
@@ -246,21 +227,12 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
 export async function DELETE(_: NextRequest, { params }: { params: Promise<{ collection: string; id: string }> }) {
   const { collection, id } = await params;
   if (!valid(collection)) return NextResponse.json({ error: 'Invalid collection' }, { status: 400 });
-  if (collection === 'dsc_audit_logs') {
-    return NextResponse.json({ error: 'DSC audit logs cannot be deleted.' }, { status: 403 });
-  }
   let db;
   try {
     db = await getDb();
   } catch (err) {
     console.error('MongoDB DELETE failed, using fallback DB', err);
     db = getFallbackDb();
-  }
-  if (collection === 'sales_invoices') {
-    const existing = await (await db).collection('sales_invoices').findOne(idFilter(id));
-    if (existing?.isDscSigned) {
-      return NextResponse.json({ error: 'Digitally signed invoices cannot be deleted.' }, { status: 403 });
-    }
   }
   const result = await (await db).collection(collection).deleteOne(idFilter(id));
   return new NextResponse(null, { status: result.deletedCount ? 204 : 404 });

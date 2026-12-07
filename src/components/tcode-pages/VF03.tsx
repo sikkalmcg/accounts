@@ -4,125 +4,18 @@ import { useState, useMemo, useEffect, useCallback, useRef } from "react";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { useDatabase, useCollection, useMemoDatabase } from "@/database";
 import { collection, query, orderBy } from "@/database/mongo";
-import { Search, Filter, Download, Printer, ArrowUpDown, ChevronUp, ChevronDown, PrinterIcon, X, Clock, CheckCircle2, FileDown, RotateCcw, ShieldCheck, Settings, History, AlertCircle, XCircle, Loader2 } from "lucide-react";
+import { Search, Filter, Download, Printer, ArrowUpDown, ChevronUp, ChevronDown, PrinterIcon, X, Clock, CheckCircle2, FileDown, RotateCcw } from "lucide-react";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
-import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger, DialogClose } from "@/components/ui/dialog";
+import { Dialog, DialogContent, DialogTitle, DialogClose } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import dynamic from "next/dynamic";
 import { cn } from "@/lib/utils";
 import PlantMultiSelect from "./PlantMultiSelect";
 import { downloadCsv, formatSapDateTime } from "@/lib/csv-export";
 import { getRecordPlantIds } from "@/lib/plant-master";
 import { matchesDateRange } from "./IRNShared";
-import DscSigningDialog, { getCertDisplayStatus, isInvoiceIrnComplete } from "./DscSigningDialog";
-import { DscAuditLog, DscCertificate, DscRowStatus, DscSignatureMetadata, formatDscSignatureDate } from "@/lib/dsc-types";
 import { computeItemTableColumns, getInvoiceItemCellValue, type ItemTableColumnInput } from "@/lib/invoice-items-table";
 import InvoiceCompanyHeader from "./InvoiceCompanyHeader";
-import {
-  detectLocalDscSigningCapability,
-  detectLocalDscTokens,
-  fetchDscAuditHistory,
-  getSavedDscCertificateId,
-  isUsableWindowsStoreCertificate,
-  signInvoiceWithHardwareDscToken,
-  type DscSigningCapability,
-} from "@/lib/dsc-token-bridge";
-
-const LazySignedInvoicePdfPreview = dynamic(() => import("./SignedInvoicePdfPreview"), {
-  ssr: false,
-  loading: () => (
-    <div className="flex h-full min-h-[240px] w-full items-center justify-center text-sm text-gray-600">
-      Loading signed PDF preview…
-    </div>
-  ),
-});
-
-function SignedInvoicePreviewPanel({
-  pdfData,
-  invoiceNumber,
-}: {
-  pdfData: string;
-  invoiceNumber: string;
-}) {
-  const [attempt, setAttempt] = useState(0);
-  const [loadError, setLoadError] = useState<string | null>(null);
-  const [pdfObjectUrl, setPdfObjectUrl] = useState<string | null>(null);
-  const timeoutRef = useRef<number | null>(null);
-
-  const clearTimeoutRef = useCallback(() => {
-    if (timeoutRef.current !== null) {
-      window.clearTimeout(timeoutRef.current);
-      timeoutRef.current = null;
-    }
-  }, []);
-
-  useEffect(() => {
-    setLoadError(null);
-    clearTimeoutRef();
-    timeoutRef.current = window.setTimeout(() => {
-      setLoadError("The signed PDF preview did not become ready. Retry or open the PDF in a new tab.");
-    }, 16000);
-    return clearTimeoutRef;
-  }, [pdfData, attempt, clearTimeoutRef]);
-
-  useEffect(() => {
-    if (!loadError) {
-      setPdfObjectUrl(null);
-      return;
-    }
-    const match = /^data:application\/pdf;base64,([A-Za-z0-9+/=\s]+)$/i.exec(pdfData);
-    if (!match) {
-      setPdfObjectUrl(null);
-      return;
-    }
-    try {
-      const binary = atob(match[1].replace(/\s/g, ""));
-      const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
-      const url = URL.createObjectURL(new Blob([bytes.buffer], { type: "application/pdf" }));
-      setPdfObjectUrl(url);
-      return () => URL.revokeObjectURL(url);
-    } catch {
-      setPdfObjectUrl(null);
-    }
-  }, [pdfData, loadError]);
-
-  if (loadError) {
-    return (
-      <div role="alert" className="flex h-full min-h-[240px] flex-col items-center justify-center gap-3 p-6 text-sm text-red-700">
-        <p>{loadError}</p>
-        <div className="flex items-center gap-4">
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            onClick={() => {
-              clearTimeoutRef();
-              setLoadError(null);
-              setAttempt((value) => value + 1);
-            }}
-          >
-            Retry
-          </Button>
-          {pdfObjectUrl && (
-            <a href={pdfObjectUrl} target="_blank" rel="noopener noreferrer" className="font-semibold underline">
-              Open signed PDF in new tab
-            </a>
-          )}
-        </div>
-      </div>
-    );
-  }
-
-  return (
-    <LazySignedInvoicePdfPreview
-      key={`${invoiceNumber}-${attempt}`}
-      pdfData={pdfData}
-      invoiceNumber={invoiceNumber}
-      onPreviewSettled={clearTimeoutRef}
-    />
-  );
-}
 
 const getInitialDates = () => {
   const now = new Date();
@@ -531,21 +424,6 @@ export const InvoicePreview = ({ invoice, copyLabel, firms, customerMap }: { inv
             )}
           </div>
           <div className="text-right pr-4 flex flex-col items-end">
-            <div className="w-72 max-w-full flex items-end justify-end mb-1.5">
-              {invoice.isDscSigned && invoice.dscSignature && invoice.dscSignature.validationStatus === "Valid" && (
-                <div className="relative flex w-full flex-col items-center justify-center gap-1 text-center select-none">
-                  <div className="w-full min-w-0">
-                    <p className="font-bold text-[10px] leading-tight text-emerald-700">Signature valid</p>
-                    <p className="mt-1 max-w-full whitespace-normal break-words text-[9px] leading-tight text-gray-800">
-                      Digitally signed by: {invoice.dscSignature.certificateHolder}
-                    </p>
-                    <p className="mt-1 whitespace-normal break-words text-[8px] leading-tight text-gray-700">
-                      Date: {formatDscSignatureDate(invoice.dscSignature.signedAt, invoice.dscSignature.signedAtFormatted)}
-                    </p>
-                  </div>
-                </div>
-              )}
-            </div>
             <p className="font-bold text-[10px] uppercase border-t border-black pt-1 inline-block min-w-[160px] text-center tracking-wider">Authorized Signature</p>
           </div>
         </div>
@@ -554,24 +432,141 @@ export const InvoicePreview = ({ invoice, copyLabel, firms, customerMap }: { inv
   );
 };
 
-/** Downloads only the stored, cryptographically signed invoice PDF. */
-const downloadInvoice = (invoice: any) => {
-  if (!(invoice.isDscSigned || invoice.dscStatus === "Signed") || !invoice.signedPdfData) {
-    window.dispatchEvent(new CustomEvent('sap-status', {
-      detail: { text: 'A signed invoice PDF is not available for download.', isError: true }
-    }));
-    return;
+const invoicePrintCss = `
+  @page { size: A4 portrait; margin: 0; }
+  html, body { width: 210mm; margin: 0; padding: 0; background: #fff; }
+  body { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  #invoice-print-area {
+    display: block !important;
+    width: 210mm !important;
+    max-width: none !important;
+    min-height: 0 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    overflow: visible !important;
+    background: #fff !important;
   }
+  .invoice-container {
+    width: 190mm !important;
+    height: 277mm !important;
+    min-height: 277mm !important;
+    max-width: none !important;
+    margin: 10mm auto !important;
+    padding: 8mm !important;
+    border: 0.5mm solid #000 !important;
+    box-sizing: border-box !important;
+    overflow: visible !important;
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+  .page-break {
+    display: block !important;
+    width: 100% !important;
+    height: 0 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    break-after: page;
+    page-break-after: always;
+  }
+  .invoice-footer, .invoice-container tr {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+  .invoice-container table { width: 100% !important; table-layout: fixed; border-collapse: collapse; }
+  .invoice-container thead { display: table-header-group; }
+  .invoice-container th, .invoice-container td { overflow-wrap: anywhere; }
+  .qr-container, .qr-code-image {
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+  @media print {
+    html, body { width: 210mm; height: auto; margin: 0; padding: 0; }
+    #invoice-print-area { overflow: visible !important; }
+    .invoice-container { break-inside: avoid; page-break-inside: avoid; }
+  }
+`;
 
-  const link = document.createElement('a');
-  link.href = invoice.signedPdfData;
-  link.download = `${invoice.invoiceNumber}_signed.pdf`;
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  window.dispatchEvent(new CustomEvent('sap-status', {
-    detail: { text: `Digitally Signed Invoice ${invoice.invoiceNumber} downloaded`, isError: false }
-  }));
+const prepareInvoiceDocument = async (
+  targetDocument: Document,
+  source: HTMLElement,
+): Promise<void> => {
+  targetDocument.open();
+  targetDocument.write("<!doctype html><html><head></head><body></body></html>");
+  targetDocument.close();
+
+  const base = targetDocument.createElement("base");
+  base.href = window.location.href;
+  targetDocument.head.appendChild(base);
+
+  const stylesheetLoads: Promise<void>[] = [];
+  document.head.querySelectorAll('link[rel="stylesheet"], style').forEach((styleNode) => {
+    const clonedStyle = styleNode.cloneNode(true) as HTMLElement;
+    if (clonedStyle.tagName === "LINK") {
+      const link = clonedStyle as HTMLLinkElement;
+      link.href = new URL(link.getAttribute("href") || "", window.location.href).toString();
+      stylesheetLoads.push(new Promise((resolve, reject) => {
+        link.addEventListener("load", () => resolve(), { once: true });
+        link.addEventListener("error", () => reject(new Error("Invoice styles could not be loaded.")), { once: true });
+      }));
+    }
+    targetDocument.head.appendChild(clonedStyle);
+  });
+
+  const printStyle = targetDocument.createElement("style");
+  printStyle.textContent = invoicePrintCss;
+  targetDocument.head.appendChild(printStyle);
+  targetDocument.body.style.cssText = "margin:0;padding:0;background:#fff";
+  targetDocument.body.appendChild(source.cloneNode(true));
+
+  const imageLoads = Array.from(targetDocument.images).map((image) => {
+    if (image.complete) {
+      return image.naturalWidth > 0
+        ? Promise.resolve()
+        : Promise.reject(new Error("An invoice image could not be loaded."));
+    }
+    return new Promise<void>((resolve, reject) => {
+      image.addEventListener("load", () => resolve(), { once: true });
+      image.addEventListener("error", () => reject(new Error("An invoice image could not be loaded.")), { once: true });
+    });
+  });
+
+  await Promise.all([...stylesheetLoads, ...imageLoads]);
+  await targetDocument.fonts.ready;
+};
+
+const downloadInvoicePdf = async (source: HTMLElement, invoiceNumber: string) => {
+  const frame = document.createElement("iframe");
+  frame.title = "Invoice PDF rendering";
+  frame.setAttribute("aria-hidden", "true");
+  frame.style.cssText = "position:fixed;left:-10000px;top:0;width:210mm;height:297mm;border:0;visibility:hidden";
+  document.body.appendChild(frame);
+
+  try {
+    const frameDocument = frame.contentDocument;
+    if (!frameDocument) throw new Error("The invoice PDF renderer could not be initialized.");
+    await prepareInvoiceDocument(frameDocument, source);
+    const pages = Array.from(frameDocument.querySelectorAll<HTMLElement>(".invoice-container"));
+    if (pages.length !== 2) throw new Error("The invoice must contain both copies before it can be saved.");
+
+    const [{ default: html2canvas }, { jsPDF }] = await Promise.all([
+      import("html2canvas"),
+      import("jspdf"),
+    ]);
+    const pdf = new jsPDF({ orientation: "portrait", unit: "mm", format: "a4", compress: true });
+    for (const [index, page] of pages.entries()) {
+      const canvas = await html2canvas(page, {
+        scale: 2,
+        backgroundColor: "#ffffff",
+        useCORS: true,
+        logging: false,
+      });
+      if (index > 0) pdf.addPage();
+      pdf.addImage(canvas.toDataURL("image/png"), "PNG", 10, 10, 190, 277);
+    }
+    pdf.save(`${invoiceNumber}.pdf`);
+  } finally {
+    frame.remove();
+  }
 };
 
 export default function VF03() {
@@ -580,310 +575,10 @@ export default function VF03() {
   const [sortConfig, setSortConfig] = useState<{ key: string; direction: 'asc' | 'desc' } | null>(null);
   const [authorizedPlantIds, setAuthorizedPlantIds] = useState<string[]>([]);
   const [isAdmin, setIsAdmin] = useState(false);
-  const [userCanSignDsc, setUserCanSignDsc] = useState(false);
   const [selectedInvoice, setSelectedInvoice] = useState<any>(null);
   const [isPreviewOpen, setIsPreviewOpen] = useState(false);
+  const [downloadRequest, setDownloadRequest] = useState<string | null>(null);
   const [filterPlants, setFilterPlants] = useState<string[]>([]);
-  const [isDscDialogOpen, setIsDscDialogOpen] = useState(false);
-  const [activeCert, setActiveCert] = useState<DscCertificate | null>(null);
-  const [signingCapability, setSigningCapability] = useState<DscSigningCapability>({
-    bridgeRunning: false,
-    certificateBridgeRunning: false,
-    windowsStore: null,
-    message: "Signing bridge (port 17844) is not running on this PC. Start Sikka DSC Bridge, keep the token plugged in, then click Check bridge.",
-    certificateMessage: "Certificate bridge (port 17843) is not running on this PC. Start Sikka DSC Bridge, keep the token plugged in, then click Check bridge.",
-  });
-  const [signingInvoiceId, setSigningInvoiceId] = useState<string | null>(null);
-  const signingInvoiceIdRef = useRef<string | null>(null);
-  const [signedOverrides, setSignedOverrides] = useState<Record<string, any>>({});
-  const [auditInvoice, setAuditInvoice] = useState<any>(null);
-  const [auditLogs, setAuditLogs] = useState<DscAuditLog[]>([]);
-  const [isAuditLoading, setIsAuditLoading] = useState(false);
-  const [auditLoadError, setAuditLoadError] = useState<string | null>(null);
-
-  const refreshDscTokenState = useCallback(async () => {
-    let capability: DscSigningCapability | null = null;
-    try {
-      capability = await detectLocalDscSigningCapability();
-      setSigningCapability(capability);
-      if (!capability.certificateBridgeRunning) {
-        setActiveCert(null);
-        return;
-      }
-
-      const detection = await detectLocalDscTokens();
-      const certs = detection.certificates || [];
-      const savedId = getSavedDscCertificateId();
-      const normalizedSaved = savedId?.replace(/\s/g, "").toUpperCase();
-      const chosen = normalizedSaved
-        ? certs.find((cert) =>
-          (cert.thumbprint || cert.id).replace(/\s/g, "").toUpperCase() === normalizedSaved
-        ) || null
-        : null;
-      setActiveCert(chosen);
-    } catch {
-      setActiveCert(null);
-      if (!capability) {
-        setSigningCapability({
-          bridgeRunning: false,
-          certificateBridgeRunning: false,
-          windowsStore: null,
-          message: "Signing bridge (port 17844) is not running on this PC. Start Sikka DSC Bridge, keep the token plugged in, then click Check bridge.",
-          certificateMessage: "Certificate bridge (port 17843) is not running on this PC. Start Sikka DSC Bridge, keep the token plugged in, then click Check bridge.",
-        });
-      }
-    }
-  }, []);
-
-  useEffect(() => {
-    void refreshDscTokenState();
-  }, [refreshDscTokenState]);
-
-  const handleDscSuccess = (sig: DscSignatureMetadata, targetInv: any) => {
-    const inv = targetInv;
-    if (!inv) return;
-    const invKey = inv.id || inv._id;
-    if (invKey) {
-      setSignedOverrides((prev) => ({
-        ...prev,
-        [invKey]: {
-          isDscSigned: true,
-          dscStatus: "Signed",
-          dscLastError: null,
-          dscSignature: sig,
-          signedPdfData: sig.signedPdfData,
-        },
-      }));
-    }
-    if (selectedInvoice && (selectedInvoice.id === inv.id || selectedInvoice._id === inv._id)) {
-      setSelectedInvoice((prev: any) => ({
-        ...prev,
-        isDscSigned: true,
-        dscStatus: "Signed",
-        dscSignature: sig,
-        signedPdfData: sig.signedPdfData,
-      }));
-    }
-  };
-
-  const getRowDscState = useCallback(
-    (inv: any): {
-      status: DscRowStatus;
-      eligible: boolean;
-      irnComplete: boolean;
-      reason: string;
-    } => {
-      if (inv.isDscSigned || inv.dscStatus === "Signed") {
-        return {
-          status: "Signed",
-          eligible: false,
-          irnComplete: true,
-          reason: `Signed by ${inv.dscSignature?.certificateHolder || "Authorized Signatory"}`,
-        };
-      }
-
-      const irnCheck = isInvoiceIrnComplete(inv);
-      const certStatus = activeCert ? getCertDisplayStatus(activeCert) : null;
-      const normalizedSavedCertId = getSavedDscCertificateId()?.replace(/\s/g, "").toUpperCase();
-      const normalizedActiveCertId = activeCert
-        ? (activeCert.thumbprint || activeCert.id).replace(/\s/g, "").toUpperCase()
-        : "";
-
-      if (!userCanSignDsc) {
-        return {
-          status: inv.dscStatus === "Failed" ? "Failed" : "Pending",
-          eligible: false,
-          irnComplete: irnCheck.complete,
-          reason: "User does not have DSC invoice signing permission.",
-        };
-      }
-
-      if (!irnCheck.complete) {
-        return {
-          status: inv.dscStatus === "Failed" ? "Failed" : "Pending",
-          eligible: false,
-          irnComplete: false,
-          reason: irnCheck.reason || "IRN Status must be Complete.",
-        };
-      }
-
-      const docValid = Boolean(
-        inv.invoiceNumber &&
-        inv.plantId &&
-        Array.isArray(inv.items) &&
-        inv.items.length > 0
-      );
-      if (!docValid) {
-        return {
-          status: "Pending",
-          eligible: false,
-          irnComplete: true,
-          reason: "Invoice PDF data is incomplete or not ready for signing.",
-        };
-      }
-
-      if (!signingCapability.certificateBridgeRunning) {
-        return {
-          status: "Pending",
-          eligible: false,
-          irnComplete: true,
-          reason: signingCapability.certificateMessage,
-        };
-      }
-
-      if (!signingCapability.bridgeRunning) {
-        return {
-          status: "Pending",
-          eligible: false,
-          irnComplete: true,
-          reason: signingCapability.message,
-        };
-      }
-
-      if (!activeCert) {
-        return {
-          status:
-            inv.dscStatus === "Certificate Expired" ||
-            inv.dscStatus === "Certificate Invalid" ||
-            inv.dscStatus === "Failed"
-              ? inv.dscStatus
-              : "Pending",
-          eligible: false,
-          irnComplete: true,
-          reason: "No usable saved Windows DSC certificate is selected. Open DSC Settings and save a certificate selection.",
-        };
-      }
-
-      if (
-        activeCert.certificateSource !== "windows_store" ||
-        !isUsableWindowsStoreCertificate(activeCert) ||
-        normalizedSavedCertId !== normalizedActiveCertId
-      ) {
-        return {
-          status: certStatus === "Expired" ? "Certificate Expired" : "Certificate Invalid",
-          eligible: false,
-          irnComplete: true,
-          reason: activeCert.statusMessage || "The selected Windows certificate is expired, unavailable, or not valid for signing.",
-        };
-      }
-
-      if (certStatus === "Expired") {
-        return {
-          status: "Certificate Expired",
-          eligible: false,
-          irnComplete: true,
-          reason: activeCert.statusMessage || "Selected DSC certificate has expired.",
-        };
-      }
-
-      if (certStatus === "Invalid") {
-        return {
-          status: "Certificate Invalid",
-          eligible: false,
-          irnComplete: true,
-          reason: activeCert.statusMessage || "Selected DSC certificate is invalid for signing.",
-        };
-      }
-
-      if (signingCapability.windowsStore === false) {
-        return {
-          status: "Pending",
-          eligible: false,
-          irnComplete: true,
-          reason: "The local bridge reports that Windows Certificate Store signing is unsupported.",
-        };
-      }
-      if (signingCapability.windowsStore !== true) {
-        return {
-          status: "Pending",
-          eligible: false,
-          irnComplete: true,
-          reason: "The signing bridge has not confirmed Windows Certificate Store support. Detect bridges again in DSC Settings.",
-        };
-      }
-
-      if (inv.dscStatus === "Failed") {
-        return {
-          status: "Failed",
-          eligible: true,
-          irnComplete: true,
-          reason: inv.dscLastError || "Previous DSC signing failed. Eligible to retry.",
-        };
-      }
-
-      return {
-        status: "Pending",
-        eligible: true,
-        irnComplete: true,
-        reason: `Eligible for DSC signing (${activeCert.holderName})`,
-      };
-    },
-    [activeCert, signingCapability, userCanSignDsc]
-  );
-
-  const handleDirectDscSign = async (inv: any) => {
-    if (signingInvoiceIdRef.current) return;
-    if (inv.isDscSigned) {
-      window.dispatchEvent(new CustomEvent("sap-status", {
-        detail: { text: "This invoice is already digitally signed.", isError: true },
-      }));
-      return;
-    }
-
-    const state = getRowDscState(inv);
-    if (!state.eligible) {
-      window.dispatchEvent(
-        new CustomEvent("sap-status", {
-          detail: { text: `DSC signing unavailable: ${state.reason}`, isError: true },
-        })
-      );
-      return;
-    }
-
-    const rowId = String(inv._id || inv.id || inv.invoiceNumber);
-    signingInvoiceIdRef.current = rowId;
-    setSigningInvoiceId(rowId);
-    try {
-      if (!activeCert) throw new Error("Select and save a usable DSC certificate in DSC Settings.");
-      const result = await signInvoiceWithHardwareDscToken({
-        invoiceId: String(inv._id || inv.id),
-        certificate: activeCert,
-      });
-      handleDscSuccess(result.dscSignature, inv);
-      window.dispatchEvent(new CustomEvent("sap-status", {
-        detail: {
-          text: `Invoice ${inv.invoiceNumber} signed by ${result.dscSignature.certificateHolder}.`,
-          isError: false,
-        },
-      }));
-    } catch (error: unknown) {
-      window.dispatchEvent(new CustomEvent("sap-status", {
-        detail: {
-          text: error instanceof Error ? error.message : "DSC signing failed.",
-          isError: true,
-        },
-      }));
-    } finally {
-      signingInvoiceIdRef.current = null;
-      setSigningInvoiceId(null);
-    }
-  };
-
-  const handleOpenAuditHistory = async (inv: any) => {
-    setAuditInvoice(inv);
-    setIsAuditLoading(true);
-    setAuditLoadError(null);
-    try {
-      const logs = await fetchDscAuditHistory(inv.invoiceNumber);
-      setAuditLogs(logs);
-    } catch (error: unknown) {
-      setAuditLogs([]);
-      setAuditLoadError(error instanceof Error ? error.message : "Could not load DSC audit history.");
-    } finally {
-      setIsAuditLoading(false);
-    }
-  };
-
   const closePreview = useCallback(() => {
     setIsPreviewOpen(false);
     setSelectedInvoice(null);
@@ -941,10 +636,8 @@ export default function VF03() {
     if (stored) {
       const parsed = JSON.parse(stored);
       const adminFlag = parsed.username === "ajaysomra" || parsed.role === 'admin';
-      const perms = Array.isArray(parsed.tcodePermissions) ? parsed.tcodePermissions : [];
       setIsAdmin(adminFlag);
       setAuthorizedPlantIds(parsed.assignedPlantIds || []);
-      setUserCanSignDsc(adminFlag || (perms.includes("VF03") && parsed.dscSigningAllowed !== false));
     }
   }, []);
 
@@ -974,12 +667,7 @@ export default function VF03() {
   const sortedData = useMemo(() => {
     if (!invoices) return [];
 
-    const mergedInvoices = invoices.map((inv) => {
-      const ov = signedOverrides[inv.id] || (inv._id ? signedOverrides[inv._id] : null);
-      return ov ? { ...inv, ...ov } : inv;
-    });
-
-    let baseData = isAdmin ? mergedInvoices : mergedInvoices.filter(i => authorizedPlantIds.includes(i.plantId));
+    let baseData = isAdmin ? invoices : invoices.filter(i => authorizedPlantIds.includes(i.plantId));
 
     // Apply multi-plant filter
     if (filterPlants.length > 0) {
@@ -1020,7 +708,7 @@ export default function VF03() {
       if (aStr > bStr) return sortConfig.direction === 'asc' ? 1 : -1;
       return 0;
     });
-  }, [invoices, search, sortConfig, isAdmin, authorizedPlantIds, customerMap, filterPlants, fromDate, toDate, signedOverrides]);
+  }, [invoices, search, sortConfig, isAdmin, authorizedPlantIds, customerMap, filterPlants, fromDate, toDate]);
 
   // Reset to first page whenever filters/search change
   useEffect(() => {
@@ -1048,12 +736,11 @@ export default function VF03() {
       window.dispatchEvent(new CustomEvent('sap-status', { detail: { text: "No records to export", isError: true } }));
       return;
     }
-    const headers = ["#", "Output", "Plant", "Invoice Number", "Invoice Date", "Consignor Name", "Bill to Party Name", "Charge Type", "Taxable Amount", "CGST", "SGST", "IGST", "Gross Amount", "IRN Status", "DSC Sign"];
+    const headers = ["#", "Output", "Plant", "Invoice Number", "Invoice Date", "Consignor Name", "Bill to Party Name", "Charge Type", "Taxable Amount", "CGST", "SGST", "IGST", "Gross Amount", "IRN Status"];
     const rows = sortedData.map((inv, i) => {
       const consigneeName = inv.snapshotBillTo?.name || (customerMap[inv.billTo] ? customerMap[inv.billTo].name : inv.billTo);
       const isNonTaxInv = inv.docType?.toUpperCase() === "NON-TAX INVOICE";
       const irnStatus = inv.status === "Cancelled" ? "Cancelled" : isNonTaxInv ? "Non-Tax" : (!inv.irnNumber ? "Pending IRN" : "Completed");
-      const dscState = getRowDscState(inv);
       return [
         i + 1,
         "",
@@ -1069,7 +756,6 @@ export default function VF03() {
         inv.totals?.igst || 0,
         inv.totals?.grossAmount || 0,
         irnStatus,
-        dscState.status,
       ];
     });
     downloadCsv("VF03", headers, rows);
@@ -1080,128 +766,34 @@ export default function VF03() {
     return sortConfig.direction === 'asc' ? <ChevronUp className="h-3 w-3 ml-1 text-blue-600" /> : <ChevronDown className="h-3 w-3 ml-1 text-blue-600" />;
   };
 
-  const handlePrint = (invoiceNumber?: string) => {
-    const invNo = invoiceNumber || selectedInvoice?.invoiceNumber || "Invoice";
+  const reportInvoiceOutputError = (error: unknown, fallback: string) => {
+    window.dispatchEvent(new CustomEvent("sap-status", {
+      detail: {
+        text: error instanceof Error ? error.message : fallback,
+        isError: true,
+      },
+    }));
+  };
 
-    if (selectedInvoice?.isDscSigned || selectedInvoice?.dscStatus === "Signed") {
-      if (!selectedInvoice.signedPdfData) {
-        window.dispatchEvent(new CustomEvent('sap-status', {
-          detail: { text: 'The signed PDF is not available to print.', isError: true }
-        }));
-        return;
-      }
-
-      const base64 = selectedInvoice.signedPdfData.replace(/^data:application\/pdf;base64,/i, '');
-      if (base64 === selectedInvoice.signedPdfData) {
-        window.dispatchEvent(new CustomEvent('sap-status', {
-          detail: { text: 'The signed PDF has an unsupported format and cannot be printed.', isError: true }
-        }));
-        return;
-      }
-
-      const printWindow = window.open('', '_blank');
-      if (!printWindow) {
-        window.dispatchEvent(new CustomEvent('sap-status', {
-          detail: { text: 'Allow pop-ups to print the signed PDF.', isError: true }
-        }));
-        return;
-      }
-
-      try {
-        const binary = atob(base64);
-        const bytes = new Uint8Array(binary.length);
-        for (let index = 0; index < binary.length; index += 1) {
-          bytes[index] = binary.charCodeAt(index);
-        }
-
-        const pdfUrl = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }));
-        printWindow.document.title = invNo;
-        printWindow.document.documentElement.style.height = '100%';
-        printWindow.document.body.style.cssText = 'height:100%;margin:0';
-        const frame = printWindow.document.createElement('iframe');
-        frame.title = `Signed invoice ${invNo}`;
-        frame.style.cssText = 'width:100%;height:100%;border:0';
-        frame.onload = () => {
-          frame.contentWindow?.focus();
-          frame.contentWindow?.print();
-          window.setTimeout(() => URL.revokeObjectURL(pdfUrl), 60000);
-        };
-        frame.onerror = () => {
-          URL.revokeObjectURL(pdfUrl);
-          printWindow.close();
-          window.dispatchEvent(new CustomEvent('sap-status', {
-            detail: { text: 'The signed PDF could not be opened for printing.', isError: true }
-          }));
-        };
-        frame.src = pdfUrl;
-        printWindow.document.body.appendChild(frame);
-      } catch {
-        printWindow.close();
-        window.dispatchEvent(new CustomEvent('sap-status', {
-          detail: { text: 'The signed PDF could not be opened for printing.', isError: true }
-        }));
-      }
-      return;
-    }
-
-    const previewArea = document.getElementById('invoice-print-area');
-    if (!previewArea) {
+  const handlePrint = () => {
+    const previewArea = document.getElementById("invoice-print-area");
+    if (!(previewArea instanceof HTMLElement)) {
       window.dispatchEvent(new CustomEvent('sap-status', {
         detail: { text: 'The invoice preview is unavailable for printing.', isError: true }
       }));
       return;
     }
 
-    const printWindow = window.open('', '_blank');
+    const printWindow = window.open("", "_blank");
     if (!printWindow) {
       window.dispatchEvent(new CustomEvent('sap-status', {
-        detail: { text: 'Allow pop-ups to print the invoice preview.', isError: true }
+        detail: { text: 'Allow pop-ups to print the invoice.', isError: true }
       }));
       return;
     }
 
-    const printDocument = printWindow.document;
-    printDocument.open();
-    printDocument.write('<!doctype html><html><head></head><body></body></html>');
-    printDocument.close();
-    printDocument.title = invNo;
-    printDocument.body.className = document.body.className;
-    printDocument.body.setAttribute('style', document.body.getAttribute('style') || '');
-    printDocument.documentElement.className = document.documentElement.className;
-    printDocument.documentElement.setAttribute('style', document.documentElement.getAttribute('style') || '');
-
-    const base = printDocument.createElement('base');
-    base.href = window.location.href;
-    printDocument.head.appendChild(base);
-
-    const stylesheetLoads: Promise<void>[] = [];
-    document.head.querySelectorAll('link[rel="stylesheet"], style').forEach((styleNode) => {
-      const clonedStyle = styleNode.cloneNode(true) as HTMLElement;
-      if (clonedStyle.tagName === 'LINK') {
-        const link = clonedStyle as HTMLLinkElement;
-        link.href = new URL(link.getAttribute('href') || '', window.location.href).toString();
-        stylesheetLoads.push(new Promise((resolve, reject) => {
-          link.addEventListener('load', () => resolve(), { once: true });
-          link.addEventListener('error', () => reject(new Error('Invoice print styles could not be loaded.')), { once: true });
-        }));
-      }
-      printDocument.head.appendChild(clonedStyle);
-    });
-
-    printDocument.body.appendChild(previewArea.cloneNode(true));
-    const imageLoads = Array.from(printDocument.images).map((image) => {
-      if (image.complete) {
-        return image.naturalWidth > 0
-          ? Promise.resolve()
-          : Promise.reject(new Error('An invoice image could not be loaded for printing.'));
-      }
-      return new Promise<void>((resolve, reject) => {
-        image.addEventListener('load', () => resolve(), { once: true });
-        image.addEventListener('error', () => reject(new Error('An invoice image could not be loaded for printing.')), { once: true });
-      });
-    });
-
-    void Promise.all([...stylesheetLoads, ...imageLoads])
+    printWindow.document.title = "Invoice";
+    void prepareInvoiceDocument(printWindow.document, previewArea)
       .then(() => {
         printWindow.focus();
         printWindow.addEventListener('afterprint', () => printWindow.close(), { once: true });
@@ -1209,14 +801,41 @@ export default function VF03() {
       })
       .catch((error: unknown) => {
         printWindow.close();
-        window.dispatchEvent(new CustomEvent('sap-status', {
-          detail: {
-            text: error instanceof Error ? error.message : 'The invoice preview could not be prepared for printing.',
-            isError: true,
-          }
-        }));
+        reportInvoiceOutputError(error, "The invoice could not be prepared for printing.");
       });
   };
+
+  const handleDownloadPdf = async () => {
+    const previewArea = document.getElementById("invoice-print-area");
+    if (!(previewArea instanceof HTMLElement) || !selectedInvoice) {
+      reportInvoiceOutputError(new Error("The invoice preview is unavailable for download."), "The invoice preview is unavailable for download.");
+      return;
+    }
+
+    try {
+      await downloadInvoicePdf(previewArea, selectedInvoice.invoiceNumber);
+      window.dispatchEvent(new CustomEvent("sap-status", {
+        detail: { text: `Invoice ${selectedInvoice.invoiceNumber} downloaded as PDF.`, isError: false },
+      }));
+    } catch (error: unknown) {
+      reportInvoiceOutputError(error, "The invoice PDF could not be generated.");
+    }
+  };
+
+  useEffect(() => {
+    if (!downloadRequest || !isPreviewOpen || selectedInvoice?.invoiceNumber !== downloadRequest) return;
+
+    let secondFrame = 0;
+    const firstFrame = window.requestAnimationFrame(() => {
+      secondFrame = window.requestAnimationFrame(() => {
+        void handleDownloadPdf().finally(() => setDownloadRequest(null));
+      });
+    });
+    return () => {
+      window.cancelAnimationFrame(firstFrame);
+      if (secondFrame) window.cancelAnimationFrame(secondFrame);
+    };
+  }, [downloadRequest, isPreviewOpen, selectedInvoice]);
 
   return (
     <div className="w-full flex flex-col bg-white min-h-full">
@@ -1329,32 +948,8 @@ export default function VF03() {
             </div>
           </div>
 
-          {/* DSC Settings Icon, Records & CSV Download */}
+          {/* Records & CSV Download */}
           <div className="flex items-center gap-3">
-            <TooltipProvider>
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    disabled={!userCanSignDsc}
-                    onClick={() => {
-                      setIsDscDialogOpen(true);
-                    }}
-                    className="h-7 text-[10px] font-bold uppercase rounded-none bg-white border-blue-400 text-blue-900 hover:bg-blue-50 px-2.5 flex items-center gap-1.5 shadow-xs cursor-pointer disabled:opacity-50"
-                  >
-                    <Settings className="h-3.5 w-3.5 text-blue-700" />
-                    <ShieldCheck className="h-3.5 w-3.5 text-emerald-700" />
-                    <span>DSC Settings</span>
-                    {activeCert && getCertDisplayStatus(activeCert) === "Valid" && (
-                      <span className="text-emerald-700 font-black">✓</span>
-                    )}
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent>DSC Certificate Settings</TooltipContent>
-              </Tooltip>
-            </TooltipProvider>
             <div className="text-[11px] font-bold text-gray-700 uppercase tracking-tight bg-gray-100 border border-gray-300 px-2.5 py-1 rounded-sm shadow-sm whitespace-nowrap">
               Records: <span className="text-blue-900 font-extrabold">{sortedData.length}</span>
             </div>
@@ -1412,15 +1007,14 @@ export default function VF03() {
                 <div className="flex items-center justify-end">Gross Amount <SortIcon column="totals.grossAmount" /></div>
               </TableHead>
               <TableHead className="text-[11px] font-bold border-r w-32 text-center">IRN Status</TableHead>
-              <TableHead className="w-44 text-center text-[11px] font-bold border-r">DSC Sign</TableHead>
               <TableHead className="w-20 text-center text-[11px] font-bold">Download</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
             {isInvoicesLoading ? (
-              <TableRow><TableCell colSpan={16} className="text-center py-10 text-xs">LOADING...</TableCell></TableRow>
+              <TableRow><TableCell colSpan={15} className="text-center py-10 text-xs">LOADING...</TableCell></TableRow>
             ) : sortedData.length === 0 ? (
-              <TableRow><TableCell colSpan={16} className="text-center py-10 text-xs text-red-500 font-bold uppercase">Please select at least one Plant.</TableCell></TableRow>
+              <TableRow><TableCell colSpan={15} className="text-center py-10 text-xs text-red-500 font-bold uppercase">Please select at least one Plant.</TableCell></TableRow>
             ) : paginatedData.map((inv, i) => {
               const consigneeName = inv.snapshotBillTo?.name || (customerMap[inv.billTo] ? customerMap[inv.billTo].name : inv.billTo);
               const rowNumber = (safePage - 1) * PAGE_SIZE + i + 1;
@@ -1464,83 +1058,20 @@ export default function VF03() {
                   <TableCell className="p-0 px-2 text-[11px] border-r text-right pr-2 text-gray-600">₹ {(inv.totals?.igst || 0).toLocaleString()}</TableCell>
                   <TableCell className="p-0 px-2 text-[11px] border-r text-right font-black text-emerald-800 pr-2">₹ {(inv.totals?.grossAmount || 0).toLocaleString()}</TableCell>
                   <TableCell className="p-0 px-2 text-[10px] border-r text-center">{irnStatus}</TableCell>
-                  <TableCell className="p-0 px-1.5 border-r text-center">
-                    {(() => {
-                      const dscState = getRowDscState(inv);
-                      const statusColor =
-                        dscState.status === "Signed"
-                          ? "bg-emerald-50 text-emerald-700 border-emerald-300"
-                          : dscState.status === "Failed"
-                            ? "bg-amber-50 text-amber-800 border-amber-300"
-                            : dscState.status === "Certificate Expired" || dscState.status === "Certificate Invalid"
-                              ? "bg-red-50 text-red-700 border-red-300"
-                              : "bg-slate-50 text-slate-600 border-slate-300";
-
-                      return (
-                        <div className="flex items-center justify-between gap-1">
-                          <span
-                            title={dscState.reason}
-                            className={`px-1.5 py-0.5 text-[9.5px] font-bold border inline-flex items-center gap-1 whitespace-nowrap ${statusColor}`}
-                          >
-                            {dscState.status}
-                            {(dscState.status === "Signed" || (dscState.irnComplete && dscState.eligible)) && (
-                              <span className="text-emerald-600 font-black" title="IRN Complete & DSC Eligibility Passed">✓</span>
-                            )}
-                          </span>
-
-                          <div className="flex items-center gap-1 shrink-0">
-                            {!inv.isDscSigned && inv.dscStatus !== "Signed" && (
-                              <Button
-                                size="sm"
-                                disabled={signingInvoiceId !== null || !dscState.eligible}
-                                onClick={() => void handleDirectDscSign(inv)}
-                                className="h-5 px-1.5 text-[9px] font-bold bg-blue-700 hover:bg-blue-800 text-white rounded-none uppercase cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-                                title={dscState.reason}
-                              >
-                                {signingInvoiceId === String(inv._id || inv.id || inv.invoiceNumber) ? (
-                                  <Loader2 className="h-3 w-3 animate-spin" />
-                                ) : "Sign"}
-                              </Button>
-                            )}
-                            <button
-                              type="button"
-                              onClick={() => handleOpenAuditHistory(inv)}
-                              className="p-0.5 text-gray-500 hover:text-blue-700 cursor-pointer"
-                              title="View DSC Audit History"
-                            >
-                              <History className="h-3.5 w-3.5" />
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    })()}
-                  </TableCell>
                   <TableCell className="p-0 text-center">
-                    {(() => {
-                      const signed = inv.isDscSigned || inv.dscStatus === "Signed";
-                      const canDownload = signed && Boolean(inv.signedPdfData);
-                      const downloadTitle = canDownload
-                        ? "Download signed PDF invoice"
-                        : signed
-                          ? "Signed PDF is unavailable"
-                          : inv.dscStatus === "Failed"
-                            ? "DSC signature failed — retry signing before download"
-                            : "DSC signature pending — sign first to download";
-
-                      return (
-                        <span className="inline-flex" title={downloadTitle}>
-                          <button
-                            type="button"
-                            onClick={() => downloadInvoice(inv)}
-                            disabled={!canDownload}
-                            aria-label={downloadTitle}
-                            className={`p-1 ${canDownload ? "text-blue-500 hover:text-blue-600" : "cursor-not-allowed text-gray-400 opacity-50"}`}
-                          >
-                            <Download className="h-3.5 w-3.5" />
-                          </button>
-                        </span>
-                      );
-                    })()}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedInvoice(inv);
+                        setDownloadRequest(inv.invoiceNumber);
+                        setIsPreviewOpen(true);
+                      }}
+                      aria-label={`Download invoice ${inv.invoiceNumber} as PDF`}
+                      title={`Download ${inv.invoiceNumber}.pdf`}
+                      className="p-1 text-blue-600 hover:text-blue-800"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                    </button>
                   </TableCell>
                 </TableRow>
               );
@@ -1622,51 +1153,17 @@ export default function VF03() {
                   Document Output: {selectedInvoice.invoiceNumber}
                 </DialogTitle>
                 <div className="flex flex-wrap items-center justify-end gap-2">
-                  {selectedInvoice.isDscSigned || selectedInvoice.dscStatus === "Signed" ? (
-                    <Button
-                      size="sm"
-                      disabled
-                      className="h-7 rounded-none bg-emerald-700 text-white gap-1.5 text-[10px] font-bold px-3 cursor-not-allowed opacity-90"
-                      title={`Digitally signed by ${selectedInvoice.dscSignature?.certificateHolder} on ${selectedInvoice.dscSignature?.signedAtFormatted}`}
-                    >
-                      <CheckCircle2 className="h-3.5 w-3.5 text-emerald-300" /> DSC SIGNED ✓
-                    </Button>
-                  ) : (
-                    (() => {
-                      const previewDsc = getRowDscState(selectedInvoice);
-                      return (
-                        <Button
-                          size="sm"
-                          disabled={signingInvoiceId !== null || !previewDsc.eligible}
-                          onClick={() => void handleDirectDscSign(selectedInvoice)}
-                          className="h-7 rounded-none bg-amber-600 hover:bg-amber-700 text-white gap-1.5 text-[10px] font-bold px-3 shadow-xs cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-                          title={previewDsc.reason}
-                        >
-                          {signingInvoiceId === String(selectedInvoice._id || selectedInvoice.id || selectedInvoice.invoiceNumber)
-                            ? <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                            : <ShieldCheck className="h-3.5 w-3.5" />}
-                          SIGN INVOICE
-                        </Button>
-                      );
-                    })()
-                  )}
                   <Button
                     size="sm"
-                    onClick={() => handlePrint(selectedInvoice.invoiceNumber)}
+                    onClick={handlePrint}
                     className="h-7 rounded-none bg-emerald-600 hover:bg-emerald-700 gap-2 text-[10px] font-bold px-4"
                   >
                     <Printer className="h-3.5 w-3.5" /> PRINT COPIES
                   </Button>
                   <Button
                     size="sm"
-                    disabled={!(selectedInvoice.isDscSigned || selectedInvoice.dscStatus === "Signed") || !selectedInvoice.signedPdfData}
-                    onClick={() => downloadInvoice(selectedInvoice)}
-                    className="h-7 rounded-none bg-sky-700 hover:bg-sky-800 gap-2 text-[10px] font-bold px-4 disabled:cursor-not-allowed disabled:opacity-50"
-                    title={
-                      (selectedInvoice.isDscSigned || selectedInvoice.dscStatus === "Signed") && selectedInvoice.signedPdfData
-                        ? "Download the cryptographically signed PDF"
-                        : "Sign the invoice before saving a signed PDF"
-                    }
+                    onClick={() => void handleDownloadPdf()}
+                    className="h-7 rounded-none bg-sky-700 hover:bg-sky-800 gap-2 text-[10px] font-bold px-4"
                   >
                     <FileDown className="h-3.5 w-3.5" /> SAVE AS PDF
                   </Button>
@@ -1684,114 +1181,15 @@ export default function VF03() {
                 </div>
               </div>
               <div className="min-h-0 flex-1 overflow-auto bg-white" id="invoice-print-area">
-                {selectedInvoice.isDscSigned || selectedInvoice.dscStatus === "Signed" ? (
-                  selectedInvoice.signedPdfData ? (
-                    <SignedInvoicePreviewPanel
-                      pdfData={selectedInvoice.signedPdfData}
-                      invoiceNumber={selectedInvoice.invoiceNumber}
-                    />
-                  ) : (
-                    <div role="alert" className="p-6 text-sm text-red-700">
-                      The signed PDF is unavailable, so the verified invoice cannot be previewed.
-                    </div>
-                  )
-                ) : (
-                  <>
-                    <InvoicePreview invoice={selectedInvoice} copyLabel="ORIGINAL: FOR RECIPIENT" firms={firms} customerMap={customerMap} />
-                    <div className="page-break"></div>
-                    <InvoicePreview invoice={selectedInvoice} copyLabel="DUPLICATE: FOR CONSIGNEE" firms={firms} customerMap={customerMap} />
-                  </>
-                )}
+                <InvoicePreview invoice={selectedInvoice} copyLabel="ORIGINAL: FOR RECIPIENT" firms={firms} customerMap={customerMap} />
+                <div className="page-break"></div>
+                <InvoicePreview invoice={selectedInvoice} copyLabel="DUPLICATE: FOR CONSIGNEE" firms={firms} customerMap={customerMap} />
               </div>
             </>
           )}
         </DialogContent>
       </Dialog>
 
-      {/* DSC Certificate Settings */}
-      <DscSigningDialog
-        isOpen={isDscDialogOpen}
-        onClose={() => {
-          setIsDscDialogOpen(false);
-          void refreshDscTokenState();
-        }}
-        onCertificateUpdated={(_, chosen) => setActiveCert(chosen)}
-      />
-
-      {/* Invoice-wise DSC Audit History Dialog */}
-      <Dialog open={!!auditInvoice} onOpenChange={(open) => { if (!open) setAuditInvoice(null); }}>
-        <DialogContent className="max-w-3xl max-h-[85vh] overflow-y-auto p-0 rounded-none border border-gray-400 shadow-2xl">
-          <div className="bg-[#1e293b] text-white p-3 flex justify-between items-center sticky top-0 z-10">
-            <DialogTitle className="text-xs font-bold uppercase tracking-wider flex items-center gap-2">
-              <History className="h-4 w-4 text-sky-400" />
-              DSC Audit History • Invoice {auditInvoice?.invoiceNumber}
-            </DialogTitle>
-            <button
-              type="button"
-              onClick={() => setAuditInvoice(null)}
-              className="text-white hover:bg-white/10 p-1 rounded-sm cursor-pointer"
-            >
-              <X className="h-4 w-4" />
-            </button>
-          </div>
-          <div className="p-4 bg-white">
-            {isAuditLoading ? (
-              <div className="py-10 text-center text-xs text-gray-500 flex items-center justify-center gap-2">
-                <Loader2 className="h-4 w-4 animate-spin" /> Loading DSC Audit History...
-              </div>
-            ) : auditLoadError ? (
-              <div role="alert" className="py-10 text-center text-xs text-red-700">
-                {auditLoadError}
-              </div>
-            ) : auditLogs.length === 0 ? (
-              <div className="py-10 text-center text-xs text-gray-500">
-                {auditInvoice?.isDscSigned || auditInvoice?.dscStatus === "Signed"
-                  ? "Signed (audit record not available)"
-                  : "No DSC signing attempts recorded for this invoice yet."}
-              </div>
-            ) : (
-              <Table>
-                <TableHeader className="bg-[#e7ebf1]">
-                  <TableRow className="h-8">
-                    <TableHead className="text-[10px] font-bold border-r">Date &amp; Time (IST)</TableHead>
-                    <TableHead className="text-[10px] font-bold border-r">Customer</TableHead>
-                    <TableHead className="text-[10px] font-bold border-r">DSC Certificate Holder</TableHead>
-                    <TableHead className="text-[10px] font-bold border-r">Serial Number</TableHead>
-                    <TableHead className="text-[10px] font-bold border-r">Signed By</TableHead>
-                    <TableHead className="text-[10px] font-bold border-r">Verification</TableHead>
-                    <TableHead className="text-[10px] font-bold border-r">Result</TableHead>
-                    <TableHead className="text-[10px] font-bold">Error Details</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {auditLogs.map((log, idx) => (
-                    <TableRow key={idx} className="text-[10.5px] border-b">
-                      <TableCell className="font-mono whitespace-nowrap border-r">{log.signingDateFormatted || log.createdAt}</TableCell>
-                      <TableCell className="font-mono border-r">{log.customerCode || auditInvoice?.billTo || "-"}</TableCell>
-                      <TableCell className="font-semibold border-r">{log.certificateHolder || "-"}</TableCell>
-                      <TableCell className="font-mono border-r">{log.certificateSerialNumber || "-"}</TableCell>
-                      <TableCell className="border-r">{log.signedBy || log.userName || log.userId}</TableCell>
-                      <TableCell className="border-r">{log.signatureVerificationStatus || log.validationStatus}</TableCell>
-                      <TableCell className="border-r">
-                        <span
-                          className={`px-1.5 py-0.5 text-[9.5px] font-bold border ${
-                            log.signingResult === "Success" || log.status === "Success"
-                              ? "bg-emerald-50 text-emerald-700 border-emerald-300"
-                              : "bg-red-50 text-red-700 border-red-300"
-                          }`}
-                        >
-                          {log.signingResult || log.status}
-                        </span>
-                      </TableCell>
-                      <TableCell className="text-red-700">{log.errorDetails || log.failureReason || "-"}</TableCell>
-                    </TableRow>
-                  ))}
-                </TableBody>
-              </Table>
-            )}
-          </div>
-        </DialogContent>
-      </Dialog>
     </div>
   );
 }
