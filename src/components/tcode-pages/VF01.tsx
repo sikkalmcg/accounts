@@ -32,6 +32,7 @@ interface InvoiceItem {
   uom: string;
   rate: string;
   amount: number;
+  taxableAmountInput?: string;
   gstRate: number;
   customValues: string[];
   isFixedCharge: boolean; // To track if the rate is manual
@@ -806,13 +807,17 @@ export default function VF01() {
         if (field === 'desc') {
           const selectedOption = availableOptions.find(opt => opt.id === val);
           if (selectedOption) {
-            const isManualRate = !selectedOption.price || (typeof selectedOption.price === 'number' && selectedOption.price <= 0) || selectedOption.price === 'FIX';
+            const isFixRate = typeof selectedOption.price === 'string' && selectedOption.price.trim().toUpperCase() === 'FIX';
+            const isManualRate = !selectedOption.price || (typeof selectedOption.price === 'number' && selectedOption.price <= 0) || isFixRate;
             updated.hsn = selectedOption.hsn;
-            updated.rate = selectedOption.price === 'FIX' ? '' : sanitizeAmountInput(String(selectedOption.price));
+            updated.rate = isFixRate ? 'FIX' : (isManualRate ? '' : sanitizeAmountInput(String(selectedOption.price)));
             updated.uom = selectedOption.uom;
             updated.gstRate = selectedOption.gstRate;
             updated.descName = selectedOption.materialName || selectedOption.materialCode;
             updated.isFixedCharge = isManualRate;
+            updated.qty = isFixRate ? '' : updated.qty;
+            updated.taxableAmountInput = isFixRate ? '' : undefined;
+            updated.amount = 0;
             setNoValidPriceRowMaterial("");
           } else {
             updated.hsn = "";
@@ -821,6 +826,7 @@ export default function VF01() {
             updated.gstRate = 0;
             updated.descName = val;
             updated.isFixedCharge = true;
+            updated.taxableAmountInput = undefined;
             setNoValidPriceRowMaterial(val ? val : "");
           }
         }
@@ -831,7 +837,13 @@ export default function VF01() {
           updated.isFixedCharge = true;
         }
 
-        if (updated.isFixedCharge) {
+        const isFixRate = updated.rate.trim().toUpperCase() === 'FIX';
+        if (field === 'amount' && isFixRate) {
+          updated.taxableAmountInput = sanitizeAmountInput(val);
+          updated.amount = roundToTwo(Number(updated.taxableAmountInput) || 0);
+        } else if (isFixRate) {
+          updated.amount = updated.amount || 0;
+        } else if (updated.isFixedCharge) {
           updated.amount = roundToTwo(Number(updated.rate) || 0);
         } else {
           updated.amount = roundToTwo((Number(updated.qty) || 0) * (Number(updated.rate) || 0));
@@ -1966,15 +1978,31 @@ export default function VF01() {
                     <TableCell className="p-0 border-r text-center font-bold text-[10px] text-purple-700"><Input className="h-full border-none text-center bg-gray-50 text-xs" value={row.gstRate ? `${row.gstRate}%` : "-"} readOnly /></TableCell>
                     <TableCell className="p-0 border-r">
                       <Input
-                        type="number"
-                        className={cn("h-full border-none text-center font-bold text-xs", row.isFixedCharge ? "bg-white text-emerald-700" : "bg-gray-100 text-gray-600")}
+                        type={row.rate.trim().toUpperCase() === 'FIX' ? "text" : "number"}
+                        className={cn("h-full border-none text-center font-bold text-xs", row.isFixedCharge && row.rate.trim().toUpperCase() !== 'FIX' ? "bg-white text-emerald-700" : "bg-gray-100 text-gray-600")}
                         value={row.rate}
                         onChange={e => updateItem(row.id, 'rate', e.target.value)}
-                        readOnly={!row.isFixedCharge}
-                        title={row.isFixedCharge ? "Fixed charge - editable" : "Basic Rate from VK13 - read only"}
+                        readOnly={row.rate.trim().toUpperCase() === 'FIX' || !row.isFixedCharge}
+                        title={row.rate.trim().toUpperCase() === 'FIX' ? "Fixed rate" : row.isFixedCharge ? "Fixed charge - editable" : "Basic Rate from VK13 - read only"}
                       />
                     </TableCell>
-                    <TableCell className="p-0 border-r bg-gray-50/50 text-right text-[11px] px-2 font-mono pr-4">{formatAmount(row.amount)}</TableCell>
+                    <TableCell className="p-0 border-r">
+                      {row.rate.trim().toUpperCase() === 'FIX' ? (
+                        <Input
+                          type="number"
+                          className="h-full border-none text-right text-xs font-mono pr-4 bg-white focus:bg-[#fff9c4]"
+                          value={row.taxableAmountInput ?? ""}
+                          onChange={e => updateItem(row.id, 'amount', e.target.value)}
+                          placeholder="Taxable Amount"
+                        />
+                      ) : (
+                        <Input
+                          className="h-full border-none text-right text-xs font-mono pr-4 bg-gray-100 text-gray-600"
+                          value={formatAmount(row.amount)}
+                          readOnly
+                        />
+                      )}
+                    </TableCell>
                     <TableCell className="p-0 text-center"><Button variant="ghost" size="icon" className="h-6 w-6 text-red-500" onClick={() => items.length > 1 && setItems(items.filter(i => i.id !== row.id))}><Trash2 className="h-3 w-3" /></Button></TableCell>
                   </TableRow>
                 ))}
