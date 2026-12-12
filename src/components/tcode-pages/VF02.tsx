@@ -1,7 +1,7 @@
 
 "use client";
 
-import { useState, useEffect, useCallback, useMemo } from "react";
+import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { useDatabase, useCollection, useMemoDatabase, updateDocumentNonBlocking, updateDoc } from "@/database";
 import { collection, doc, query, where, getDocs } from "@/database/mongo";
 import { Input } from "@/components/ui/input";
@@ -45,6 +45,14 @@ interface PricingOption {
   gstRate: number;
 }
 
+const isFixRate = (price: number | string | undefined): boolean =>
+  typeof price === "string" && price.trim().toUpperCase() === "FIX";
+
+const isManualRate = (price: number | string | undefined): boolean =>
+  price === undefined || price === null || price === "" ||
+  (typeof price === "number" && price <= 0) ||
+  isFixRate(price);
+
 // Helper to safely extract array of plant IDs from billing record (VOF03)
 const getRecordPlants = (record: any): string[] => {
   if (Array.isArray(record.plantIds) && record.plantIds.length > 0) {
@@ -82,6 +90,8 @@ export default function VF02() {
   const [note, setNote] = useState("");
   
   const [items, setItems] = useState<InvoiceItem[]>([]);
+  const [savedFixRowIds, setSavedFixRowIds] = useState<Set<string>>(new Set());
+  const evaluatedSavedDocumentRef = useRef<string | null>(null);
   const [customHeaders, setCustomHeaders] = useState<string[]>([]);
   
   // Master Data State
@@ -233,12 +243,38 @@ export default function VF02() {
     fetchOptions();
   }, [plantId, docCategory, billTo, db, materials]);
 
+  useEffect(() => {
+    if (!selectedDocId || !availableOptions.length || evaluatedSavedDocumentRef.current === selectedDocId) return;
+
+    evaluatedSavedDocumentRef.current = selectedDocId;
+    const fixIds = new Set<string>();
+
+    setItems(prev => prev.map(item => {
+      const opt = availableOptions.find(o =>
+        o.materialCode === item.desc ||
+        o.materialName === item.descName ||
+        o.materialName === item.desc
+      );
+      if (opt && isFixRate(opt.price)) {
+        fixIds.add(item.id);
+        return { ...item, rate: "FIX", isFixedCharge: true };
+      }
+      if (opt) {
+        return { ...item, isFixedCharge: false };
+      }
+      return item;
+    }));
+    setSavedFixRowIds(fixIds);
+  }, [selectedDocId, availableOptions]);
+
   const handleSearch = async () => {
     if (!searchInvoiceNo || !searchPlantId) {
       window.dispatchEvent(new CustomEvent('sap-status', { detail: { text: "Enter Number and Plant ID", isError: true } }));
       return;
     }
 
+    evaluatedSavedDocumentRef.current = null;
+    setSavedFixRowIds(new Set());
     setIsSearching(true);
     try {
       const q = query(collection(db, "sales_invoices"), 
@@ -332,6 +368,14 @@ return {
   // Standard item updater (non-REIMBURSEMENT charge types)
   const updateItem = (id: string, field: keyof InvoiceItem | number, val: string) => {
     if (isLockedByTime) return;
+    if (field === 'desc') {
+      setSavedFixRowIds(prev => {
+        if (!prev.has(id)) return prev;
+        const next = new Set(prev);
+        next.delete(id);
+        return next;
+      });
+    }
     setItems(prev => prev.map(i => {
       if (i.id === id) {
         if (typeof field === 'number') {
@@ -396,13 +440,26 @@ return {
 
           // Non-IRN: allow normal assignment
           if (opt) {
-            const isManualRate = !opt.price || (typeof opt.price === 'number' && opt.price <= 0) || String(opt.price).trim().toUpperCase() === 'FIX';
+            const fixRate = isFixRate(opt.price);
+            const manualRate = isManualRate(opt.price);
             updated.descName = opt.materialName || opt.materialCode;
             updated.hsn = opt.hsn;
-            updated.rate = String(opt.price).trim().toUpperCase() === 'FIX' ? '' : String(opt.price);
             updated.uom = opt.uom;
             updated.gstRate = opt.gstRate;
-            updated.isFixedCharge = isManualRate;
+            updated.isFixedCharge = manualRate;
+
+            if (fixRate) {
+              updated.rate = "FIX";
+              updated.qty = "";
+              updated.amount = 0;
+            } else if (manualRate) {
+              updated.rate = "";
+              updated.qty = "";
+              updated.amount = 0;
+            } else {
+              updated.rate = sanitizeAmountInput(String(opt.price));
+              updated.amount = roundToTwo((Number(updated.qty) || 0) * (Number(updated.rate) || 0));
+            }
           } else {
             updated.descName = val;
             updated.hsn = "";
@@ -410,6 +467,8 @@ return {
             updated.uom = "";
             updated.gstRate = 0;
             updated.isFixedCharge = true;
+            updated.qty = "";
+            updated.amount = 0;
           }
         }
         if (field === 'hsn') {
@@ -423,14 +482,17 @@ return {
         }
         if (field === 'qty') {
           if (isIrnGenerated) return i;
+          if (updated.rate.trim().toUpperCase() === 'FIX' || updated.isFixedCharge) {
+            return { ...updated, amount: updated.amount || 0 };
+          }
         }
         if (field === 'amount') {
           if (isIrnGenerated) return i;
-          updated.amount = roundToTwo(Number(sanitizeAmountInput(val)) || 0);
-          if (Number(updated.qty) > 0) {
-            updated.rate = sanitizeAmountInput(String(roundToTwo(updated.amount / Number(updated.qty))));
+          if (updated.rate.trim().toUpperCase() === 'FIX') {
+            updated.amount = roundToTwo(Number(sanitizeAmountInput(val)) || 0);
+            return updated;
           }
-          return updated;
+          return i;
         }
         if (isIrnGenerated) {
           return updated;
@@ -1091,7 +1153,9 @@ const noBillingConfigMessage = "No Document Type and Charge Type are configured 
                       </TableRow>
                     </TableHeader>
                     <TableBody>
-                      {items.map((row, idx) => (
+                      {items.map((row, idx) => {
+                        const isFixRow = row.rate.trim().toUpperCase() === "FIX";
+                        return (
                         <TableRow key={row.id} className="h-7 hover:bg-blue-50/30">
                           <TableCell className="p-0 text-center text-[10px] text-gray-400">{idx + 1}</TableCell>
                           <TableCell className="p-0 border-r">
@@ -1133,24 +1197,23 @@ const noBillingConfigMessage = "No Document Type and Charge Type are configured 
                               placeholder="HSN/SAC" 
                             />
                           </TableCell>
-                          <TableCell className="p-0 border-r"><Input type="number" className="h-full border-none shadow-none text-center font-bold text-blue-800" value={row.qty} onChange={e => updateItem(row.id, 'qty', e.target.value)} disabled={isLockedByTime || isIrnGenerated} /></TableCell>
+                          <TableCell className="p-0 border-r"><Input type="number" className="h-full border-none shadow-none text-center font-bold text-blue-800" value={row.qty} onChange={e => updateItem(row.id, 'qty', e.target.value)} disabled={isLockedByTime || isIrnGenerated || savedFixRowIds.has(row.id)} /></TableCell>
                           <TableCell className="p-0 border-r text-center text-[10px] text-gray-500">{row.uom}</TableCell>
                           <TableCell className="p-0 border-r">
                             <Input
                               type="number"
-                              className={cn("h-full border-none shadow-none text-center", row.isFixedCharge && !isIrnGenerated && !isLockedByTime ? "bg-white font-bold text-emerald-700" : "bg-gray-100 text-gray-600")}
+                              className="h-full border-none shadow-none text-center bg-gray-100 text-gray-600"
                               value={row.rate}
-                              onChange={e => updateItem(row.id, 'rate', e.target.value)}
-                              readOnly={!row.isFixedCharge || isIrnGenerated || isLockedByTime}
-                              disabled={isLockedByTime || isIrnGenerated}
-                              title={row.isFixedCharge ? "Fixed charge - editable" : "Basic Rate from VK13 - read only"}
+                              readOnly
+                              disabled={isLockedByTime || isIrnGenerated || true}
+                              title={isFixRow ? "Fixed rate" : "Basic Rate from VK13 - read only"}
                             />
                           </TableCell>
                           {/* Taxable Amount */}
                           <TableCell className="p-0 border-r text-right text-[11px] font-mono font-bold">
                             {isLockedByTime || isIrnGenerated ? (
                               <div className="bg-gray-50/50 px-2 pr-4 py-1 text-right text-[11px]">{formatAmount(row.amount)}</div>
-                            ) : (
+                            ) : isFixRow ? (
                               <Input
                                 type="number"
                                 step="0.01"
@@ -1158,6 +1221,13 @@ const noBillingConfigMessage = "No Document Type and Charge Type are configured 
                                 value={row.amount ?? ""}
                                 onChange={e => updateItem(row.id, 'amount', e.target.value)}
                                 placeholder="0.00"
+                              />
+                            ) : (
+                              <Input
+                                className="h-full border-none shadow-none text-right text-xs font-mono pr-4 bg-gray-100 text-gray-600"
+                                value={formatAmount(row.amount)}
+                                readOnly
+                                disabled
                               />
                             )}
                           </TableCell>
@@ -1167,7 +1237,8 @@ const noBillingConfigMessage = "No Document Type and Charge Type are configured 
                             </TableCell>
                           )}
                         </TableRow>
-                      ))}
+                        );
+                      })}
                     </TableBody>
                   </>
                 )}
